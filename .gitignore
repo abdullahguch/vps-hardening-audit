@@ -19,3 +19,5 @@ dist/*.tmp.*
 # Test scratch space
 tests/tmp/
 /tmp/
+
+AGENTS.md

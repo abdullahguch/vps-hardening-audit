@@ -50,7 +50,7 @@ script:
 The repository ships a pre-built standalone script in `dist/`:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/your-org/vps-hardening-audit/main/dist/vps-hardening-audit.sh
+curl -fsSLO https://raw.githubusercontent.com/abdullahguch/vps-hardening-audit/main/dist/vps-hardening-audit.sh
 less vps-hardening-audit.sh          # audit the auditor, it is read-only
 sudo sh vps-hardening-audit.sh
 ```
@@ -58,14 +58,14 @@ sudo sh vps-hardening-audit.sh
 Or stream it directly (review first if you prefer):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/your-org/vps-hardening-audit/main/dist/vps-hardening-audit.sh \
+curl -fsSL https://raw.githubusercontent.com/abdullahguch/vps-hardening-audit/main/dist/vps-hardening-audit.sh \
   | sudo sh -s -- --json --output /tmp/audit.json
 ```
 
 ### From a clone
 
 ```sh
-git clone https://github.com/your-org/vps-hardening-audit.git
+git clone https://github.com/abdullahguch/vps-hardening-audit.git
 cd vps-hardening-audit
 sudo ./bin/vps-hardening-audit
 ```
