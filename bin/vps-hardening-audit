@@ -1,0 +1,293 @@
+#!/usr/bin/env sh
+# vps-hardening-audit - read-only security & configuration audit for Linux VPS.
+#
+# This is the multi-file entrypoint. The standalone build (dist/) is produced
+# by scripts/build-single-file.sh and embeds lib/ + checks/ inline.
+#
+# The tool never modifies the host: it only reads files, queries read-only
+# commands and writes a report to stdout or the path given with --output.
+
+VHA_VERSION="1.0.0"
+
+_vha_dirname() {
+  case "$1" in
+    */*) printf '%s\n' "${1%/*}" ;;
+    *)   printf '.\n' ;;
+  esac
+}
+
+_vha_abspath() {
+  ( unset CDPATH; cd -- "$1" 2>/dev/null && pwd )
+}
+
+_VHA_BIN=$0
+case "$_VHA_BIN" in
+  */*) _VHA_SELF=$_VHA_BIN ;;
+  *)   _VHA_SELF=$(command -v "$_VHA_BIN" 2>/dev/null || printf '%s' "$_VHA_BIN") ;;
+esac
+_VHA_DIR=$(_vha_abspath "$(_vha_dirname "$_VHA_SELF")")
+[ -n "$_VHA_DIR" ] || _VHA_DIR=$(pwd)
+VHA_ROOT=$(_vha_abspath "$_VHA_DIR/..")
+unset _VHA_SELF _VHA_DIR
+
+for _VHA_LIB in core scoring report; do
+  # shellcheck source=/dev/null
+  . "$VHA_ROOT/lib/$_VHA_LIB.sh"
+done
+for _VHA_CHECK in "$VHA_ROOT"/checks/*.sh; do
+  # shellcheck source=/dev/null
+  . "$_VHA_CHECK"
+done
+unset _VHA_LIB _VHA_CHECK _VHA_BIN _VHA_DIR
+
+# >>> BEGIN MAIN
+
+usage() {
+  cat <<'EOF'
+vps-hardening-audit - read-only security audit for Linux VPS and self-hosted hosts
+
+USAGE
+  vps-hardening-audit [OPTIONS]
+
+OPTIONS
+  --json, --format json     Emit machine-readable JSON instead of text
+  --format text             Emit the colorized human report (default)
+  -o, --output FILE         Write the report to FILE (use - for stdout)
+  --fixtures DIR            Audit a recorded fixture tree instead of the host
+  --with-network            Enable TLS certificate and DNS (SPF/DMARC) checks
+  --domain DOMAIN           Domain used by --with-network checks
+  --only LIST               Run only these modules (comma separated)
+  --exclude LIST            Skip these modules (comma separated)
+  --min-score N             Exit 3 when the score is below N (no failures)
+  --no-color                Disable ANSI colors
+  -v, --verbose             Show evidence for passing checks too
+  -q, --quiet               Only print the summary
+  -l, --list-checks         List checks and exit
+  -V, --version             Print version and exit
+  -h, --help                Show this help and exit
+
+MODULES
+  SSH    SSH daemon configuration and host key permissions
+  FW     Host firewall posture (ufw/firewalld/nftables/iptables)
+  NET    Publicly bound listening sockets and risky ports
+  UPD    Unattended upgrades and pending security updates
+  FS     Sensitive file permissions (shadow, sudoers, cron, /tmp, ...)
+  SYS    Kernel/network sysctl hardening flags
+  WEB    TLS certificate expiry (requires --with-network --domain)
+  DNS    SPF and DMARC records (requires --with-network --domain)
+
+EXIT CODES
+  0  no findings            1  warnings only
+  2  one or more failures   3  score below --min-score
+  64 invalid usage          74 could not write the report file
+
+EXAMPLES
+  sudo ./bin/vps-hardening-audit
+  sudo ./bin/vps-hardening-audit --json --output report.json
+  ./bin/vps-hardening-audit --with-network --domain example.com
+  ./bin/vps-hardening-audit --only SSH,FS --verbose
+
+The audit is strictly read-only: nothing on the host is modified.
+EOF
+}
+
+vha_selector_match() {
+  # $1 = comma/space separated selector, $2 = module prefixes ("SSH FW")
+  [ -z "$1" ] && return 1
+  _vsm_sel=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr ',' ' ')
+  for _vsm_t in $_vsm_sel; do
+    case " $2 " in
+      *" $_vsm_t "*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+_validate_selector() {
+  _vvs_bad=""
+  _vvs_sel=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr ',' ' ')
+  for _vvs_t in $_vvs_sel; do
+    # shellcheck disable=SC2194  # constant list is intentional
+    case " SSH FW NET UPD FS SYS WEB DNS " in
+      *" $_vvs_t "*) : ;;
+      *) _vvs_bad="$_vvs_bad $_vvs_t" ;;
+    esac
+  done
+  if [ -n "$_vvs_bad" ]; then
+    printf 'vps-hardening-audit: unknown module(s):%s\n' "$_vvs_bad" >&2
+    printf 'Valid modules: SSH FW NET UPD FS SYS WEB DNS\n' >&2
+    exit 64
+  fi
+}
+
+usage_error() {
+  printf 'vps-hardening-audit: %s\n' "$1" >&2
+  printf 'Try --help for usage.\n' >&2
+  exit 64
+}
+
+run_group() {
+  _rg_name=$1
+  _rg_prefixes=$2
+  _rg_fn=$3
+  if [ -n "${VHA_ONLY:-}" ] && ! vha_selector_match "$VHA_ONLY" "$_rg_prefixes"; then
+    return 0
+  fi
+  if [ -n "${VHA_EXCLUDE:-}" ] && vha_selector_match "$VHA_EXCLUDE" "$_rg_prefixes"; then
+    return 0
+  fi
+  "$_rg_fn"
+}
+
+main() {
+  VHA_ONLY=${VHA_ONLY:-}
+  VHA_EXCLUDE=${VHA_EXCLUDE:-}
+  VHA_MIN_SCORE=${VHA_MIN_SCORE:-}
+  VHA_OUTPUT=${VHA_OUTPUT:-}
+  VHA_FORMAT=${VHA_FORMAT:-text}
+  VHA_DOMAIN=${VHA_DOMAIN:-}
+  VHA_WITH_NETWORK=${VHA_WITH_NETWORK:-0}
+  VHA_VERBOSE=${VHA_VERBOSE:-0}
+  VHA_QUIET=${VHA_QUIET:-0}
+  VHA_COLOR=${VHA_COLOR:-auto}
+  # shellcheck disable=SC2034  # consumed by lib/core.sh and lib/report.sh
+  VHA_RESULTS=""
+
+  _vha_list=0
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --*=*)
+        _vha_k=${1%%=*}
+        _vha_v=${1#*=}
+        shift
+        set -- "$_vha_k" "$_vha_v" "$@"
+        ;;
+    esac
+
+    case "$1" in
+      --json)
+        VHA_FORMAT=json ;;
+      --format)
+        [ $# -ge 2 ] || usage_error "--format requires an argument"
+        VHA_FORMAT=$2; shift ;;
+      --format=*)
+        VHA_FORMAT=${1#*=} ;;
+      -o|--output)
+        [ $# -ge 2 ] || usage_error "$1 requires an argument"
+        VHA_OUTPUT=$2; shift ;;
+      --fixtures)
+        [ $# -ge 2 ] || usage_error "--fixtures requires a directory"
+        VHA_FIXTURES=$2; shift ;;
+      --with-network)
+        VHA_WITH_NETWORK=1 ;;
+      --domain)
+        [ $# -ge 2 ] || usage_error "--domain requires a domain name"
+        VHA_DOMAIN=$2; shift ;;
+      --only)
+        [ $# -ge 2 ] || usage_error "--only requires a module list"
+        VHA_ONLY=$2; shift ;;
+      --exclude)
+        [ $# -ge 2 ] || usage_error "--exclude requires a module list"
+        VHA_EXCLUDE=$2; shift ;;
+      --min-score)
+        [ $# -ge 2 ] || usage_error "--min-score requires a number"
+        VHA_MIN_SCORE=$2; shift ;;
+      --no-color)
+        VHA_COLOR=never ;;
+      -v|--verbose)
+        VHA_VERBOSE=1 ;;
+      -q|--quiet)
+        VHA_QUIET=1 ;;
+      -l|--list-checks)
+        _vha_list=1 ;;
+      -V|--version)
+        printf 'vps-hardening-audit %s\n' "$VHA_VERSION"
+        exit 0 ;;
+      -h|--help)
+        usage
+        exit 0 ;;
+      --)
+        shift
+        break ;;
+      *)
+        usage_error "unknown option: $1" ;;
+    esac
+    shift
+  done
+
+  if [ $# -gt 0 ]; then
+    usage_error "unexpected argument: $1"
+  fi
+
+  case "$VHA_FORMAT" in
+    text|json) : ;;
+    *) usage_error "invalid --format: $VHA_FORMAT (expected text or json)" ;;
+  esac
+
+  if [ -n "$VHA_MIN_SCORE" ]; then
+    case "$VHA_MIN_SCORE" in
+      ''|*[!0-9]*) usage_error "--min-score must be an integer between 0 and 100" ;;
+    esac
+    if [ "$VHA_MIN_SCORE" -gt 100 ]; then
+      usage_error "--min-score must be between 0 and 100"
+    fi
+  fi
+
+  [ -n "$VHA_ONLY" ] && _validate_selector "$VHA_ONLY"
+  [ -n "$VHA_EXCLUDE" ] && _validate_selector "$VHA_EXCLUDE"
+
+  if [ -n "$VHA_FIXTURES" ]; then
+    if [ ! -d "$VHA_FIXTURES" ]; then
+      usage_error "fixture directory not found: $VHA_FIXTURES"
+    fi
+    # shellcheck disable=SC2034  # consumed by lib/core.sh path helpers
+    VHA_ROOTFS="$VHA_FIXTURES/root"
+  fi
+
+  if [ "$_vha_list" = "1" ]; then
+    printf '%-9s %-8s %s\n' "ID" "SEVERITY" "TITLE"
+    vha_catalog | awk -F'|' '{ printf "%-9s %-8s %s\n", $1, $2, $3 }'
+    exit 0
+  fi
+
+  if [ -n "$VHA_OUTPUT" ]; then
+    VHA_COLOR=never
+  fi
+  vha_setup_colors
+
+  run_group SSH  "SSH"      check_ssh
+  run_group FW   "FW"       check_firewall
+  run_group NET  "NET"      check_network_ports
+  run_group UPD  "UPD"      check_system_updates
+  run_group FS   "FS"       check_filesystem_perms
+  run_group SYS  "SYS"      check_kernel_sysctl
+  run_group WEB  "WEB DNS"  check_web_mail_hygiene
+
+  vha_compute_summary
+
+  if [ -n "$VHA_OUTPUT" ]; then
+    if [ "$VHA_OUTPUT" = "-" ]; then
+      if [ "$VHA_FORMAT" = "json" ]; then vha_report_json; else vha_report_text; fi
+    else
+      _vha_write_ok=1
+      if [ "$VHA_FORMAT" = "json" ]; then
+        vha_report_json > "$VHA_OUTPUT" || _vha_write_ok=0
+      else
+        vha_report_text > "$VHA_OUTPUT" || _vha_write_ok=0
+      fi
+      if [ "$_vha_write_ok" -ne 1 ]; then
+        printf 'vps-hardening-audit: cannot write report to %s\n' "$VHA_OUTPUT" >&2
+        exit 74
+      fi
+      printf 'Report written to %s (%s, %s checks, score %s/100)\n' \
+        "$VHA_OUTPUT" "$VHA_FORMAT" "$VHA_TOTAL" "$VHA_SCORE" >&2
+    fi
+  else
+    if [ "$VHA_FORMAT" = "json" ]; then vha_report_json; else vha_report_text; fi
+  fi
+
+  exit "$(vha_exit_status)"
+}
+
+main "$@"

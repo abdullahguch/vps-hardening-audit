@@ -1,0 +1,12 @@
+# path mode owner
+/etc/shadow 644 root
+/etc/passwd 664 root
+/etc/group 664 root
+/etc/gshadow 644 root
+/etc/sudoers 666 root
+/etc/sudoers.d/90-cloud-init 666 root
+/etc/crontab 666 root
+/etc/cron.d 777 root
+/root 755 root
+/tmp 777 root
+/etc/ssh/ssh_host_ed25519_key 644 root

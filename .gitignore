@@ -1,0 +1,21 @@
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+
+# Local reports and scratch files
+report.json
+report.txt
+*.report.json
+*.log
+
+# Build leftovers (dist/*.sh is committed on purpose)
+dist/*.tmp.*
+*.tmp
+
+# Test scratch space
+tests/tmp/
+/tmp/

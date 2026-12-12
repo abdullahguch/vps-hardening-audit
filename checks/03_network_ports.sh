@@ -1,0 +1,114 @@
+#!/usr/bin/env sh
+# checks/03_network_ports.sh - publicly bound listening sockets.
+#
+# Parses ss(8) output (or netstat(8) as a fallback) and reports sockets bound
+# to wildcard addresses (0.0.0.0 / [::] / *). No connections are opened.
+
+_ports_public() {
+  printf '%s\n' "$1" | awk '
+    function iswild(a) {
+      return a ~ /^(0\.0\.0\.0|\[::\]|::|\*):/
+    }
+    {
+      proto = tolower($1)
+      if (proto !~ /^(tcp|udp)/) next
+      state = toupper($2)
+      if (state != "LISTEN" && state != "UNCONN") next
+      addr = ""
+      for (i = 4; i <= NF; i++) {
+        if ($i ~ /:[0-9]+$/ && $i !~ /:\*$/) { addr = $i; break }
+      }
+      if (addr == "") next
+      if (!iswild(addr)) next
+      port = addr
+      sub(/.*:/, "", port)
+      key = port "/" proto
+      if (key in seen) next
+      seen[key] = 1
+      print port, proto, addr
+    }'
+}
+
+_ports_classify() {
+  # $1 = port, prints legacy|data|dev|other
+  case "$1" in
+    21|23|512|513|514|445|3389|2375|2376) printf 'legacy' ;;
+    2379|2380|3306|5432|5984|6379|9200|11211|27017) printf 'data' ;;
+    3000|5000|5601|8000|8080|8081|9000|9090|15672) printf 'dev' ;;
+    *) printf 'other' ;;
+  esac
+}
+
+check_network_ports() {
+  _np_raw=""
+  _np_rc=127
+  _np_raw=$(vha_cmd ss_tuln ss -tuln 2>/dev/null); _np_rc=$?
+  if [ "$_np_rc" -ne 0 ]; then
+    _np_raw=$(vha_cmd netstat_tuln netstat -tuln 2>/dev/null); _np_rc=$?
+  fi
+
+  if [ "$_np_rc" -ne 0 ]; then
+    _np_msg="cannot enumerate sockets (ss/netstat unavailable)"
+    vha_skip NET-001 NET LOW "Public listening socket inventory" "$_np_msg"
+    vha_skip NET-002 NET CRITICAL "No legacy plaintext admin services exposed" "$_np_msg"
+    vha_skip NET-003 NET HIGH "No databases or caches publicly exposed" "$_np_msg"
+    vha_skip NET-004 NET LOW "No development/app ports publicly exposed" "$_np_msg"
+    return 0
+  fi
+
+  _np_list=$(_ports_public "$_np_raw")
+  _np_legacy=""
+  _np_data=""
+  _np_dev=""
+  _np_inventory=""
+  _np_count=0
+
+  if [ -n "$_np_list" ]; then
+    while IFS=' ' read -r _np_port _np_proto _np_addr; do
+      [ -n "$_np_port" ] || continue
+      _np_count=$((_np_count + 1))
+      _np_inventory="$_np_inventory $_np_port/$_np_proto"
+      case "$(_ports_classify "$_np_port")" in
+        legacy) _np_legacy="$_np_legacy $_np_port/$_np_proto" ;;
+        data)   _np_data="$_np_data $_np_port/$_np_proto" ;;
+        dev)    _np_dev="$_np_dev $_np_port/$_np_proto" ;;
+      esac
+    done <<EOF
+$_np_list
+EOF
+  fi
+
+  if [ "$_np_count" -eq 0 ]; then
+    vha_pass NET-001 NET LOW "Public listening socket inventory" "no public TCP/UDP listeners bound to wildcard addresses"
+  else
+    vha_pass NET-001 NET LOW "Public listening socket inventory" \
+      "$_np_count public listener(s):$(printf '%s' "$_np_inventory" | cut -c1-400)"
+  fi
+
+  if [ -n "$_np_legacy" ]; then
+    vha_fail NET-002 NET CRITICAL "No legacy plaintext admin services exposed" \
+      "public legacy service(s):$_np_legacy" \
+      "ss -tulpn | grep -E ':(21|23|445|3389|2375)\\b'  # stop or firewall the service"
+  else
+    vha_pass NET-002 NET CRITICAL "No legacy plaintext admin services exposed" \
+      "no telnet/FTP/SMB/RDP/docker-API ports publicly bound"
+  fi
+
+  if [ -n "$_np_data" ]; then
+    vha_fail NET-003 NET HIGH "No databases or caches publicly exposed" \
+      "public data service(s):$_np_data" \
+      "bind the service to 127.0.0.1 or restrict access with your firewall (e.g. ufw deny <port>)"
+  else
+    vha_pass NET-003 NET HIGH "No databases or caches publicly exposed" \
+      "no database/cache ports publicly bound"
+  fi
+
+  if [ -n "$_np_dev" ]; then
+    vha_warn NET-004 NET LOW "No development/app ports publicly exposed" \
+      "public dev/app port(s):$_np_dev" \
+      "bind dev servers to 127.0.0.1 or put them behind a reverse proxy with TLS"
+  else
+    vha_pass NET-004 NET LOW "No development/app ports publicly exposed" \
+      "no common development/app ports publicly bound"
+  fi
+}
