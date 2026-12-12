@@ -2,6 +2,8 @@
 
 **One command. 46 security checks. Zero installs.**
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ff69b4?logo=github)](https://github.com/sponsors/abdullahguch)
+
 A strictly read-only security and configuration audit for Linux VPS and self-hosted
 hosts. It tells you what is wrong, how bad it is, and the exact command or config
 snippet that fixes it — without touching a single file on the machine.
