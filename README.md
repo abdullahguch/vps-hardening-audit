@@ -8,25 +8,66 @@ A strictly read-only security and configuration audit for Linux VPS and self-hos
 hosts. It tells you what is wrong, how bad it is, and the exact command or config
 snippet that fixes it — without touching a single file on the machine.
 
+## See it in action
+
+Same command, two hosts. First a neglected VPS — findings with evidence and a
+copy-pasteable fix, exit code `2`:
+
 ```console
 $ sudo ./vps-hardening-audit.sh --only SSH,FS
 
 vps-hardening-audit v1.0.0
-Host: web-01 | OS: Ubuntu 24.04.1 LTS | Kernel: 6.8.0-45-generic | Running as: root
-Mode: read-only audit | Checks: 46 | 2026-12-12T13:39:27Z
+Host: vulnerable-vps | OS: Ubuntu 20.04.6 LTS | Kernel: 5.15.0-88-generic | Running as: regular user
+Mode: read-only audit | Checks: 20 | 2026-12-12T14:11:31Z
 
+PASS  SSH-001   SSH daemon configuration file present (MEDIUM)
 FAIL  SSH-002   Root login over SSH is restricted (HIGH)
       evidence: PermitRootLogin yes
       remediate: sed -i 's/^#*PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config && sshd -t && systemctl reload sshd
-PASS  SSH-003   SSH password authentication is disabled (HIGH)
+FAIL  SSH-003   SSH password authentication is disabled (HIGH)
+      evidence: PasswordAuthentication yes
+      remediate: sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config && sshd -t && systemctl reload sshd
+FAIL  SSH-004   SSH empty passwords are rejected (CRITICAL)
+      evidence: PermitEmptyPasswords yes
+      remediate: sed -i 's/^#*PermitEmptyPasswords.*/PermitEmptyPasswords no/' /etc/ssh/sshd_config && sshd -t && systemctl reload sshd
 ...
 FAIL  FS-001    /etc/shadow permissions are restrictive (CRITICAL)
       evidence: /etc/shadow mode 644 owner root
       remediate: chown root:shadow /etc/shadow && chmod 640 /etc/shadow
+FAIL  FS-004    sudoers configuration is locked down (HIGH)
+      evidence: insecure: /etc/sudoers(mode 666); /etc/sudoers.d/90-cloud-init(mode 666);
+      remediate: chown -R root:root /etc/sudoers /etc/sudoers.d && chmod 440 /etc/sudoers && chmod 440 /etc/sudoers.d/*
 
-Summary  46 checks  |  PASS 41  WARN 2  FAIL 3  SKIP 0
-Score   72/100 (grade C)
+Summary  20 checks  |  PASS 3  WARN 5  FAIL 12  SKIP 0
+Score   19/100 (grade F)
 ```
+
+The same command after remediation — exit code `0`:
+
+```console
+$ sudo ./vps-hardening-audit.sh --only SSH,FS
+
+vps-hardening-audit v1.0.0
+Host: hardened-vps | OS: Ubuntu 24.04.1 LTS | Kernel: 6.8.0-45-generic | Running as: regular user
+Mode: read-only audit | Checks: 20 | 2026-12-12T14:11:31Z
+
+PASS  SSH-001   SSH daemon configuration file present (MEDIUM)
+PASS  SSH-002   Root login over SSH is restricted (HIGH)
+PASS  SSH-003   SSH password authentication is disabled (HIGH)
+PASS  SSH-004   SSH empty passwords are rejected (CRITICAL)
+...
+PASS  FS-001    /etc/shadow permissions are restrictive (CRITICAL)
+PASS  FS-004    sudoers configuration is locked down (HIGH)
+PASS  FS-006    /tmp is sticky and not freely writable (MEDIUM)
+PASS  FS-008    Cron configuration is not writable by non-root (MEDIUM)
+
+Summary  20 checks  |  PASS 20  WARN 0  FAIL 0  SKIP 0
+Score   100/100 (grade A)
+```
+
+Both outputs are reproducible from the fixture hosts in `tests/fixtures/`
+(`vulnerable_host` and `hardened_host`), which is exactly what the test suite
+asserts against.
 
 ## Why
 
