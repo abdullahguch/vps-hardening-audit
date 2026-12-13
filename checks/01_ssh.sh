@@ -1,68 +1,111 @@
 #!/usr/bin/env sh
 # checks/01_ssh.sh - SSH daemon configuration and host key permissions.
 #
-# Reads /etc/ssh/sshd_config plus /etc/ssh/sshd_config.d/*.conf (drop-ins).
-# OpenSSH uses the first obtained value, and distribution drop-ins are
-# included before the main settings, so drop-ins are evaluated first.
+# Effective configuration is resolved in the same order as OpenSSH:
+#   * when running as root on a live host, `sshd -T` is authoritative;
+#   * otherwise the main sshd_config is parsed and every `Include` directive
+#     is expanded in place (drop-ins are only read where the include sits,
+#     which matches distro defaults and avoids assuming an include exists).
+#
+# OpenSSH uses the first obtained value, so parsing stops at the first match
+# and at any `Match` block (per-connection overrides are not global policy).
 
 VHA_SSHD_CONF=""
+VHA_SSH_FLAT=""
+_SSH_RUNTIME=""
 
-_ssh_config_files() {
-  _sc_dir=""
-  if [ -n "$VHA_ROOTFS" ]; then
-    _sc_dir="$VHA_ROOTFS/etc/ssh/sshd_config.d"
-  else
-    _sc_dir="/etc/ssh/sshd_config.d"
-  fi
-  if [ -d "$_sc_dir" ]; then
-    for _sc_f in "$_sc_dir"/*.conf; do
-      [ -f "$_sc_f" ] || continue
-      printf '%s\n' "$_sc_f"
-    done
-  fi
+_ssh_rootfs() {
+  printf '%s' "${VHA_ROOTFS:-}"
 }
 
-_ssh_parse_file() {
-  awk -v want="$2" '
-    BEGIN { want = tolower(want); found = 0 }
+# Map a logical Include path (absolute, or relative to /etc/ssh) into the
+# fixture tree when fixtures are in use.
+_ssh_resolve_include() {
+  case "$1" in
+    /*) printf '%s%s' "$(_ssh_rootfs)" "$1" ;;
+    *)  printf '%s/etc/ssh/%s' "$(_ssh_rootfs)" "$1" ;;
+  esac
+}
+
+# Print the effective config as a flat stream, expanding Include in place.
+# Recursion runs in a subshell so each file keeps its own loop variables.
+_ssh_expand_file() {
+  _se_file=$1
+  _se_depth=${2:-0}
+  [ "$_se_depth" -le 5 ] || return 0
+  [ -r "$_se_file" ] || return 0
+  while IFS= read -r _se_line || [ -n "$_se_line" ]; do
+    _se_kw=$(printf '%s\n' "$_se_line" | awk '{ print tolower($1) }')
+    if [ "$_se_kw" = "include" ]; then
+      _se_pat=$(printf '%s\n' "$_se_line" \
+        | sed -e 's/^[[:space:]]*[Ii][Nn][Cc][Ll][Uu][Dd][Ee][[:space:]]*//' \
+              -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//')
+      _se_resolved=$(_ssh_resolve_include "$_se_pat")
+      # shellcheck disable=SC2086  # intentional glob expansion of the Include pattern
+      for _se_inc in $_se_resolved; do
+        [ -f "$_se_inc" ] || continue
+        ( _ssh_expand_file "$_se_inc" $((_se_depth + 1)) )
+      done
+    else
+      printf '%s\n' "$_se_line"
+    fi
+  done < "$_se_file"
+}
+
+# First value for a keyword in a flattened config stream.
+_ssh_parse_stream() {
+  awk -v want="$1" '
+    BEGIN { want = tolower(want) }
     {
       line = $0
-      sub(/#.*/, "", line)
-      gsub(/^[ \t]+|[ \t]+$/, "", line)
-      if (line == "") next
-      n = split(line, a, /[ \t=]+/)
-      k = tolower(a[1])
-      if (k == "match") exit
-      if (k == want && !found) {
-        v = ""
-        for (i = 2; i <= n; i++) {
-          if (a[i] == "") continue
-          v = (v == "" ? a[i] : v " " a[i])
-        }
-        print v
-        found = 1
-        exit
-      }
-    }
-  ' "$1"
+      sub(/\r$/, "", line)
+      sub(/^[ \t]+/, "", line)
+      sub(/[ \t]+$/, "", line)
+      if (line == "" || line ~ /^#/) next
+      kw = line
+      sub(/[ \t=].*/, "", kw)
+      kw = tolower(kw)
+      if (kw == "match") exit
+      if (kw != want) next
+      val = line
+      sub(/^[^ \t=]+/, "", val)
+      sub(/^[ \t=]+/, "", val)
+      sub(/[ \t]+#.*$/, "", val)
+      sub(/^"/, "", val)
+      sub(/"$/, "", val)
+      gsub(/[ \t]+/, " ", val)
+      print val
+      exit
+    }'
 }
 
-# First matching value for a keyword, or nothing.
+# First value for a keyword in `sshd -T` output.
+_ssh_parse_runtime() {
+  awk -v want="$1" '
+    tolower($1) == want {
+      $1 = ""
+      sub(/^[ \t]+/, "")
+      print
+      exit
+    }'
+}
+
 _ssh_get() {
+  _sg_want=$1
   _sg_val=""
-  for _sg_f in $(_ssh_config_files); do
-    _sg_val=$(_ssh_parse_file "$_sg_f" "$1")
-    if [ -n "$_sg_val" ]; then
-      printf '%s' "$_sg_val"
-      return 0
-    fi
-  done
-  _sg_val=$(_ssh_parse_file "$VHA_SSHD_CONF" "$1")
-  if [ -n "$_sg_val" ]; then
-    printf '%s' "$_sg_val"
-    return 0
+  if [ -n "$_SSH_RUNTIME" ]; then
+    _sg_val=$(printf '%s\n' "$_SSH_RUNTIME" | _ssh_parse_runtime "$_sg_want")
   fi
-  return 1
+  if [ -z "$_sg_val" ] && [ -n "$VHA_SSH_FLAT" ]; then
+    _sg_val=$(printf '%s\n' "$VHA_SSH_FLAT" | _ssh_parse_stream "$_sg_want")
+    # ChallengeResponseAuthentication is the legacy spelling of
+    # KbdInteractiveAuthentication; sshd treats them as the same option.
+    if [ -z "$_sg_val" ] && [ "$_sg_want" = "kbdinteractiveauthentication" ]; then
+      _sg_val=$(printf '%s\n' "$VHA_SSH_FLAT" | _ssh_parse_stream "challengeresponseauthentication")
+    fi
+  fi
+  [ -n "$_sg_val" ] || return 1
+  printf '%s' "$_sg_val"
 }
 
 _ssh_val() {
@@ -91,6 +134,19 @@ _ssh_seconds() {
   printf '%s' "$_ss_n"
 }
 
+# Remediation that writes a drop-in (OpenSSH keeps the first value) and makes
+# sure the drop-in directory is actually included. Reload works on both
+# Debian/Ubuntu (ssh) and RHEL/Fedora (sshd).
+_ssh_remediate() {
+  _sr_slug=$1
+  _sr_l1=$2
+  _sr_l2=${3:-}
+  _sr_args="'$_sr_l1'"
+  [ -n "$_sr_l2" ] && _sr_args="$_sr_args '$_sr_l2'"
+  printf "printf '%%s\\\\n' %s > /etc/ssh/sshd_config.d/00-hardening-%s.conf && { grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\\.d/' /etc/ssh/sshd_config || sed -i '1s,^,Include /etc/ssh/sshd_config.d/*.conf\\\\n,' /etc/ssh/sshd_config; } && sshd -t && { systemctl reload ssh 2>/dev/null || systemctl reload sshd; }" \
+    "$_sr_args" "$_sr_slug"
+}
+
 _ssh_skip_all() {
   _sa=$1
   vha_skip SSH-001 SSH MEDIUM "SSH daemon configuration file present" "$_sa"
@@ -114,6 +170,13 @@ check_ssh() {
     return 0
   fi
   _ssh_conf_logical=$(vha_logical "$VHA_SSHD_CONF")
+  VHA_SSH_FLAT=$(_ssh_expand_file "$VHA_SSHD_CONF" 0)
+
+  # `sshd -T` prints the merged config but requires root and a live host.
+  _SSH_RUNTIME=""
+  if [ -z "${VHA_FIXTURES:-}" ] && vha_is_root && vha_have sshd; then
+    _SSH_RUNTIME=$(sshd -T 2>/dev/null) || _SSH_RUNTIME=""
+  fi
 
   vha_pass SSH-001 SSH MEDIUM "SSH daemon configuration file present" "$_ssh_conf_logical"
 
@@ -124,7 +187,7 @@ check_ssh() {
       vha_pass SSH-002 SSH HIGH "Root login over SSH is restricted" "PermitRootLogin $_rootlogin" ;;
     *)
       vha_fail SSH-002 SSH HIGH "Root login over SSH is restricted" "PermitRootLogin $_rootlogin" \
-        "sed -i 's/^#*PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config && sshd -t && systemctl reload sshd" ;;
+        "$(_ssh_remediate root-login "PermitRootLogin prohibit-password")" ;;
   esac
 
   # SSH-003 password authentication
@@ -133,7 +196,7 @@ check_ssh() {
     vha_pass SSH-003 SSH HIGH "SSH password authentication is disabled" "PasswordAuthentication no"
   else
     vha_fail SSH-003 SSH HIGH "SSH password authentication is disabled" "PasswordAuthentication $_pwauth" \
-      "sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config && sshd -t && systemctl reload sshd"
+      "$(_ssh_remediate password-auth "PasswordAuthentication no")"
   fi
 
   # SSH-004 empty passwords
@@ -142,7 +205,7 @@ check_ssh() {
     vha_pass SSH-004 SSH CRITICAL "SSH empty passwords are rejected" "PermitEmptyPasswords no"
   else
     vha_fail SSH-004 SSH CRITICAL "SSH empty passwords are rejected" "PermitEmptyPasswords $_emptypw" \
-      "sed -i 's/^#*PermitEmptyPasswords.*/PermitEmptyPasswords no/' /etc/ssh/sshd_config && sshd -t && systemctl reload sshd"
+      "$(_ssh_remediate empty-passwords "PermitEmptyPasswords no")"
   fi
 
   # SSH-005 public key authentication
@@ -151,7 +214,7 @@ check_ssh() {
     vha_pass SSH-005 SSH MEDIUM "SSH public key authentication is enabled" "PubkeyAuthentication yes"
   else
     vha_fail SSH-005 SSH MEDIUM "SSH public key authentication is enabled" "PubkeyAuthentication $_pubkey" \
-      "sed -i 's/^#*PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config && sshd -t && systemctl reload sshd"
+      "$(_ssh_remediate pubkey-auth "PubkeyAuthentication yes")"
   fi
 
   # SSH-006 X11 forwarding
@@ -160,7 +223,7 @@ check_ssh() {
     vha_pass SSH-006 SSH LOW "SSH X11 forwarding is disabled" "X11Forwarding no"
   else
     vha_warn SSH-006 SSH LOW "SSH X11 forwarding is disabled" "X11Forwarding $_x11" \
-      "printf '\nX11Forwarding no\n' >> /etc/ssh/sshd_config && sshd -t && systemctl reload sshd"
+      "$(_ssh_remediate x11-forwarding "X11Forwarding no")"
   fi
 
   # SSH-007 MaxAuthTries
@@ -170,11 +233,11 @@ check_ssh() {
       vha_pass SSH-007 SSH MEDIUM "SSH MaxAuthTries is limited" "MaxAuthTries $_mat"
     else
       vha_fail SSH-007 SSH MEDIUM "SSH MaxAuthTries is limited" "MaxAuthTries $_mat (> 4)" \
-        "sed -i 's/^#*MaxAuthTries.*/MaxAuthTries 4/' /etc/ssh/sshd_config && sshd -t && systemctl reload sshd"
+        "$(_ssh_remediate max-auth-tries "MaxAuthTries 4")"
     fi
   else
     vha_warn SSH-007 SSH MEDIUM "SSH MaxAuthTries is limited" "not set (OpenSSH default: 6)" \
-      "printf '\nMaxAuthTries 4\n' >> /etc/ssh/sshd_config && sshd -t && systemctl reload sshd"
+      "$(_ssh_remediate max-auth-tries "MaxAuthTries 4")"
   fi
 
   # SSH-008 LoginGraceTime
@@ -184,11 +247,11 @@ check_ssh() {
       vha_pass SSH-008 SSH LOW "SSH LoginGraceTime is bounded" "LoginGraceTime $_lgt"
     else
       vha_warn SSH-008 SSH LOW "SSH LoginGraceTime is bounded" "LoginGraceTime $_lgt (> 60s)" \
-        "sed -i 's/^#*LoginGraceTime.*/LoginGraceTime 30/' /etc/ssh/sshd_config && sshd -t && systemctl reload sshd"
+        "$(_ssh_remediate login-grace-time "LoginGraceTime 30")"
     fi
   else
     vha_warn SSH-008 SSH LOW "SSH LoginGraceTime is bounded" "not set (OpenSSH default: 120s)" \
-      "printf '\nLoginGraceTime 30\n' >> /etc/ssh/sshd_config && sshd -t && systemctl reload sshd"
+      "$(_ssh_remediate login-grace-time "LoginGraceTime 30")"
   fi
 
   # SSH-009 host key permissions
@@ -223,11 +286,11 @@ check_ssh() {
       vha_pass SSH-010 SSH LOW "SSH idle sessions are timed out" "ClientAliveInterval $_cai"
     else
       vha_warn SSH-010 SSH LOW "SSH idle sessions are timed out" "ClientAliveInterval $_cai" \
-        "printf '\nClientAliveInterval 300\nClientAliveCountMax 2\n' >> /etc/ssh/sshd_config && sshd -t && systemctl reload sshd"
+        "$(_ssh_remediate idle-timeout "ClientAliveInterval 300" "ClientAliveCountMax 2")"
     fi
   else
     vha_warn SSH-010 SSH LOW "SSH idle sessions are timed out" "not set (sessions never time out)" \
-      "printf '\nClientAliveInterval 300\nClientAliveCountMax 2\n' >> /etc/ssh/sshd_config && sshd -t && systemctl reload sshd"
+      "$(_ssh_remediate idle-timeout "ClientAliveInterval 300" "ClientAliveCountMax 2")"
   fi
 
   # SSH-011 user/group allow-list
@@ -238,20 +301,20 @@ check_ssh() {
     vha_pass SSH-011 SSH LOW "SSH access is restricted to explicit users/groups" "$_allow"
   else
     vha_warn SSH-011 SSH LOW "SSH access is restricted to explicit users/groups" "no AllowUsers/AllowGroups directive" \
-      "printf '\nAllowGroups ssh-users\n' >> /etc/ssh/sshd_config && sshd -t && systemctl reload sshd"
+      "$(_ssh_remediate allow-list "AllowGroups ssh-users")"
   fi
 
-  # SSH-012 keyboard-interactive fallback
+  # SSH-012 keyboard-interactive fallback (legacy alias is handled in _ssh_get)
   _kbd=$(_ssh_val kbdinteractiveauthentication "unset")
   if [ "$_kbd" = "no" ]; then
     vha_pass SSH-012 SSH MEDIUM "SSH keyboard-interactive password fallback is disabled" "KbdInteractiveAuthentication no"
   elif [ "$_kbd" = "unset" ]; then
     vha_warn SSH-012 SSH MEDIUM "SSH keyboard-interactive password fallback is disabled" \
       "not set (may fall back to PAM password auth)" \
-      "printf '\nKbdInteractiveAuthentication no\n' >> /etc/ssh/sshd_config && sshd -t && systemctl reload sshd"
+      "$(_ssh_remediate kbd-interactive "KbdInteractiveAuthentication no")"
   else
     vha_warn SSH-012 SSH MEDIUM "SSH keyboard-interactive password fallback is disabled" \
       "KbdInteractiveAuthentication $_kbd" \
-      "sed -i 's/^#*KbdInteractiveAuthentication.*/KbdInteractiveAuthentication no/' /etc/ssh/sshd_config && sshd -t && systemctl reload sshd"
+      "$(_ssh_remediate kbd-interactive "KbdInteractiveAuthentication no")"
   fi
 }

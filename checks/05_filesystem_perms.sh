@@ -153,15 +153,20 @@ check_filesystem_perms() {
 
   # FS-007 world-writable files under /etc
   _fs7=$(vha_cmd find_world_writable find /etc -xdev -type f -perm -0002 2>/dev/null); _fs7_rc=$?
-  if [ "$_fs7_rc" -ne 0 ]; then
-    vha_skip FS-007 FS HIGH "No world-writable files under /etc" "find(1) unavailable"
-  elif [ -n "$_fs7" ]; then
-    _fs7_n=$(printf '%s\n' "$_fs7" | grep -c . 2>/dev/null || true)
-    vha_fail FS-007 FS HIGH "No world-writable files under /etc" \
-      "$_fs7_n world-writable file(s) under /etc: $(printf '%s' "$_fs7" | tr '\n' ' ' | cut -c1-300)" \
-      "chmod o-w \$(find /etc -xdev -type f -perm -0002)"
+  if [ -z "$_fs7" ]; then
+    if [ "$_fs7_rc" -ne 0 ]; then
+      vha_skip FS-007 FS HIGH "No world-writable files under /etc" \
+        "find(1) unavailable or permission denied (run as root for a full scan)"
+    else
+      vha_pass FS-007 FS HIGH "No world-writable files under /etc" "no world-writable files found under /etc"
+    fi
   else
-    vha_pass FS-007 FS HIGH "No world-writable files under /etc" "no world-writable files found under /etc"
+    _fs7_n=$(printf '%s\n' "$_fs7" | grep -c . 2>/dev/null || true)
+    _fs7_note=""
+    [ "$_fs7_rc" -ne 0 ] && _fs7_note=" (partial: permission denied on some paths)"
+    vha_fail FS-007 FS HIGH "No world-writable files under /etc" \
+      "$_fs7_n world-writable file(s) under /etc: $(printf '%s' "$_fs7" | tr '\n' ' ' | cut -c1-300)$_fs7_note" \
+      "chmod o-w \$(find /etc -xdev -type f -perm -0002)"
   fi
 
   # FS-008 cron configuration
@@ -184,4 +189,111 @@ check_filesystem_perms() {
     vha_fail FS-008 FS MEDIUM "Cron configuration is not writable by non-root" "insecure:$_fs8_bad" \
       "chmod 644 /etc/crontab && chmod 755 /etc/cron.d /etc/cron.daily /etc/cron.hourly"
   fi
+
+  # FS-009 non-root UID 0 accounts
+  if ! vha_path /etc/passwd >/dev/null 2>&1; then
+    vha_skip FS-009 FS CRITICAL "No non-root accounts have UID 0" "/etc/passwd not readable"
+  else
+    _fs9=$(vha_cat /etc/passwd 2>/dev/null | awk -F: '$3 == 0 && $1 != "root" { print $1 }')
+    if [ -n "$_fs9" ]; then
+      vha_fail FS-009 FS CRITICAL "No non-root accounts have UID 0" \
+        "non-root UID 0 account(s): $(printf '%s' "$_fs9" | tr '\n' ' ')" \
+        "usermod -u <new-uid> <account>  # or delete the account after migrating its files"
+    else
+      vha_pass FS-009 FS CRITICAL "No non-root accounts have UID 0" "only root has UID 0"
+    fi
+  fi
+
+  # FS-010 accounts with empty passwords
+  if ! vha_path /etc/shadow >/dev/null 2>&1; then
+    vha_skip FS-010 FS CRITICAL "No accounts have empty passwords" "/etc/shadow not readable (run as root)"
+  else
+    _fs10=$(vha_cat /etc/shadow 2>/dev/null | awk -F: '$2 == "" { print $1 }')
+    if [ -n "$_fs10" ]; then
+      _fs10_users=$(printf '%s' "$_fs10" | tr '\n' ' ')
+      vha_fail FS-010 FS CRITICAL "No accounts have empty passwords" \
+        "account(s) with an empty password field: $_fs10_users" \
+        "for u in $_fs10_users; do passwd -l \"\$u\"; done"
+    else
+      vha_pass FS-010 FS CRITICAL "No accounts have empty passwords" "no empty password field in /etc/shadow"
+    fi
+  fi
+
+  # FS-011 password aging policy (login.defs)
+  if ! vha_path /etc/login.defs >/dev/null 2>&1; then
+    vha_skip FS-011 FS MEDIUM "Password aging policy is enforced" "/etc/login.defs not readable"
+  else
+    _fs11=$(vha_cat /etc/login.defs 2>/dev/null)
+    _fs11_max=$(printf '%s\n' "$_fs11" | awk '$1 == "PASS_MAX_DAYS" && $2 ~ /^[0-9]+$/ { print $2; exit }')
+    _fs11_min=$(printf '%s\n' "$_fs11" | awk '$1 == "PASS_MIN_DAYS" && $2 ~ /^[0-9]+$/ { print $2; exit }')
+    _fs11_warn=$(printf '%s\n' "$_fs11" | awk '$1 == "PASS_WARN_AGE" && $2 ~ /^[0-9]+$/ { print $2; exit }')
+    if [ -z "$_fs11_max" ] || [ -z "$_fs11_min" ] || [ -z "$_fs11_warn" ]; then
+      vha_warn FS-011 FS MEDIUM "Password aging policy is enforced" \
+        "PASS_MAX_DAYS/PASS_MIN_DAYS/PASS_WARN_AGE not all set" \
+        "printf 'PASS_MAX_DAYS 90\\nPASS_MIN_DAYS 1\\nPASS_WARN_AGE 14\\n' >> /etc/login.defs"
+    elif [ "$_fs11_max" -le 365 ] && [ "$_fs11_min" -ge 1 ] && [ "$_fs11_warn" -ge 7 ]; then
+      vha_pass FS-011 FS MEDIUM "Password aging policy is enforced" \
+        "PASS_MAX_DAYS=$_fs11_max PASS_MIN_DAYS=$_fs11_min PASS_WARN_AGE=$_fs11_warn"
+    else
+      vha_fail FS-011 FS MEDIUM "Password aging policy is enforced" \
+        "PASS_MAX_DAYS=$_fs11_max PASS_MIN_DAYS=$_fs11_min PASS_WARN_AGE=$_fs11_warn (weak)" \
+        "sed -i -e 's/^PASS_MAX_DAYS.*/PASS_MAX_DAYS 90/' -e 's/^PASS_MIN_DAYS.*/PASS_MIN_DAYS 1/' -e 's/^PASS_WARN_AGE.*/PASS_WARN_AGE 14/' /etc/login.defs"
+    fi
+  fi
+
+  # FS-012 blanket NOPASSWD in sudoers
+  _fs12_bad=""
+  _fs12_seen=0
+  for _fs12_f in "${VHA_ROOTFS}/etc/sudoers" "${VHA_ROOTFS}"/etc/sudoers.d/*; do
+    [ -f "$_fs12_f" ] || continue
+    _fs12_seen=$((_fs12_seen + 1))
+    if grep -Eiq '^[[:space:]]*[^#].*NOPASSWD:[[:space:]]*ALL' "$_fs12_f" 2>/dev/null; then
+      _fs12_bad="$_fs12_bad $(vha_logical "$_fs12_f")"
+    fi
+  done
+  if [ "$_fs12_seen" -eq 0 ]; then
+    vha_skip FS-012 FS HIGH "sudoers does not grant blanket NOPASSWD" "no sudoers files readable"
+  elif [ -n "$_fs12_bad" ]; then
+    vha_fail FS-012 FS HIGH "sudoers does not grant blanket NOPASSWD" \
+      "NOPASSWD:ALL in:$_fs12_bad" \
+      "visudo -f <file>  # remove NOPASSWD:ALL or scope it to specific commands"
+  else
+    vha_pass FS-012 FS HIGH "sudoers does not grant blanket NOPASSWD" \
+      "no blanket NOPASSWD:ALL rule in $_fs12_seen sudoers file(s)"
+  fi
+
+  # FS-013 docker socket and docker group
+  _fs13_sock="/var/run/docker.sock"
+  _fs13_members=""
+  if vha_path /etc/group >/dev/null 2>&1; then
+    _fs13_members=$(vha_cat /etc/group 2>/dev/null | awk -F: '$1 == "docker" { print $4 }' | sed 's/,$//')
+  fi
+  _fs13_mode=""
+  if _fs13_meta=$(vha_file_meta "$_fs13_sock" 2>/dev/null); then
+    _fs13_mode=${_fs13_meta%% *}
+  fi
+  case "$_fs13_mode" in
+    '')
+      if [ -n "$_fs13_members" ]; then
+        vha_warn FS-013 FS HIGH "Docker socket and docker group are restricted" \
+          "docker group members: $_fs13_members (root-equivalent access)" \
+          "gpasswd -d <user> docker  # only keep accounts that need container control"
+      else
+        vha_pass FS-013 FS HIGH "Docker socket and docker group are restricted" \
+          "no docker group members and no group/other-writable socket"
+      fi ;;
+    *)
+      if _fs_nonroot_writable "$_fs13_mode"; then
+        vha_fail FS-013 FS HIGH "Docker socket and docker group are restricted" \
+          "$_fs13_sock mode $_fs13_mode is group/other-writable" \
+          "chown root:docker $_fs13_sock && chmod 660 $_fs13_sock"
+      elif [ -n "$_fs13_members" ]; then
+        vha_warn FS-013 FS HIGH "Docker socket and docker group are restricted" \
+          "docker group members: $_fs13_members (root-equivalent access)" \
+          "gpasswd -d <user> docker  # only keep accounts that need container control"
+      else
+        vha_pass FS-013 FS HIGH "Docker socket and docker group are restricted" \
+          "$_fs13_sock mode $_fs13_mode, no docker group members"
+      fi ;;
+  esac
 }

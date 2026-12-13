@@ -10,7 +10,7 @@
 # Globals
 # ---------------------------------------------------------------------------
 
-VHA_VERSION=${VHA_VERSION:-"1.0.0"}
+VHA_VERSION=${VHA_VERSION:-"0.2.0"}
 
 # When set, all host reads are redirected to this fixture directory.
 VHA_FIXTURES=${VHA_FIXTURES:-}
@@ -159,6 +159,32 @@ vha_os_pretty() {
   printf '%s' "$_vos"
 }
 
+# Lowercase distribution ID from /etc/os-release (e.g. ubuntu, debian,
+# rocky, almalinux, alpine). Falls back to uname on minimal hosts.
+vha_os_id() {
+  _void=""
+  if vha_path /etc/os-release >/dev/null 2>&1; then
+    _void=$(vha_cat /etc/os-release | sed -n 's/^ID="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' | head -n 1)
+  fi
+  if [ -z "$_void" ] && vha_path /etc/redhat-release >/dev/null 2>&1; then
+    case "$(vha_cat /etc/redhat-release)" in
+      *AlmaLinux*)   _void="almalinux" ;;
+      *Rocky*)       _void="rocky" ;;
+      *CentOS*)      _void="centos" ;;
+      *Fedora*)      _void="fedora" ;;
+      *)             _void="rhel" ;;
+    esac
+  fi
+  if [ -z "$_void" ]; then
+    case "$(uname -s 2>/dev/null)" in
+      Linux)  _void="linux" ;;
+      Darwin) _void="macos" ;;
+      *)      _void="unknown" ;;
+    esac
+  fi
+  printf '%s' "$_void" | tr '[:upper:]' '[:lower:]'
+}
+
 vha_hostname() {
   if [ -n "$VHA_FIXTURES" ] && [ -f "$VHA_FIXTURES/meta/hostname" ]; then
     head -n 1 "$VHA_FIXTURES/meta/hostname"
@@ -263,6 +289,11 @@ FS-005|MEDIUM|/root is not accessible to other users
 FS-006|MEDIUM|/tmp is sticky and not freely writable
 FS-007|HIGH|No world-writable files under /etc
 FS-008|MEDIUM|Cron configuration is not writable by non-root
+FS-009|CRITICAL|No non-root accounts have UID 0
+FS-010|CRITICAL|No accounts have empty passwords
+FS-011|MEDIUM|Password aging policy is enforced
+FS-012|HIGH|sudoers does not grant blanket NOPASSWD
+FS-013|HIGH|Docker socket and docker group are restricted
 SYS-001|MEDIUM|ASLR is enabled (randomize_va_space=2)
 SYS-002|HIGH|TCP SYN cookies are enabled
 SYS-003|MEDIUM|Reverse path filtering is enabled
@@ -274,6 +305,15 @@ SYS-008|LOW|IP forwarding is disabled (non-router hosts)
 SYS-009|LOW|Martian packet logging is enabled
 SYS-010|MEDIUM|Core dumps for setuid programs are disabled
 SYS-011|LOW|Hardlinks to protected files are restricted
+SYS-012|MEDIUM|IPv6 redirects are not accepted
+SYS-013|MEDIUM|IPv6 source-routed packets are rejected
+SYS-014|LOW|Symlinks in world-writable directories are protected
+SYS-015|LOW|Regular files in world-writable directories are protected
+SYS-016|LOW|Kernel ring buffer is restricted to root
+SYS-017|LOW|Kernel pointers are hidden from unprivileged users
+SYS-018|MEDIUM|ptrace is restricted to descendants
+SYS-019|MEDIUM|auditd is installed with audit rules
+SYS-020|HIGH|A mandatory access control framework is enforcing
 WEB-001|HIGH|TLS certificate is valid for at least 14 days
 DNS-001|MEDIUM|SPF record is published and enforcing
 DNS-002|MEDIUM|DMARC record is published and enforcing

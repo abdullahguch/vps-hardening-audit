@@ -36,7 +36,7 @@ trap 'rm -f "$TMP"' EXIT HUP INT TERM
   printf '# Source: https://github.com/abdullahguch/vps-hardening-audit\n'
   printf '#\n'
   printf '# Strictly read-only: only reads the host and writes to stdout or --output.\n'
-  printf '# shellcheck disable=SC2329  # check functions are dispatched dynamically\n\n'
+  printf '# shellcheck disable=SC2317,SC2329  # check functions are dispatched dynamically\n\n'
   printf 'VHA_VERSION="%s"\n' "$VERSION"
 
   for REL in \

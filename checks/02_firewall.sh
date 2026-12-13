@@ -5,6 +5,75 @@
 # such as ufw/iptables cannot report state, so the checks SKIP instead of
 # reporting a false negative.
 
+# True when an nftables input-hook chain has "policy drop" (other chains may
+# also drop without protecting inbound traffic).
+_fw_nft_input_drop() {
+  printf '%s\n' "$1" | awk '
+    function flush() {
+      if (blk ~ /hook[ \t]+input/ && blk ~ /policy[ \t]+drop/) found = 1
+      blk = ""
+    }
+    /^[ \t]*chain[ \t]/ {
+      if (inchain) flush()
+      inchain = 1
+      blk = $0
+      next
+    }
+    inchain {
+      blk = blk "\n" $0
+      if ($0 ~ /^[ \t]*\}/) { flush(); inchain = 0 }
+    }
+    END {
+      if (inchain) flush()
+      exit(found ? 0 : 1)
+    }'
+}
+
+# True when the last INPUT rule is an unconditional DROP/REJECT, which is the
+# common "policy ACCEPT + final drop" pattern.
+_fw_ipt_last_drop() {
+  printf '%s\n' "$1" | awk '
+    $0 ~ /^-A INPUT / { last = $0 }
+    END {
+      if (last ~ /-j[ \t]+(DROP|REJECT)([ \t]|$)/) exit 0
+      exit 1
+    }'
+}
+
+_fw_install_hint() {
+  case "$(vha_os_id)" in
+    debian|ubuntu|linuxmint|pop|kali|raspbian)
+      printf 'apt-get update && apt-get install -y ufw && ufw default deny incoming && ufw default allow outgoing && ufw allow 22/tcp && ufw --force enable' ;;
+    fedora|rhel|centos|rocky|almalinux|ol|oracle)
+      printf 'dnf install -y firewalld && systemctl enable --now firewalld && firewall-cmd --permanent --add-service=ssh && firewall-cmd --reload' ;;
+    alpine)
+      printf 'apk add --no-cache ufw && ufw default deny incoming && ufw default allow outgoing && ufw allow 22/tcp && ufw --force enable' ;;
+    *)
+      printf 'apt-get install -y ufw && ufw default deny incoming && ufw default allow outgoing && ufw allow 22/tcp && ufw --force enable' ;;
+  esac
+}
+
+_fw_f2_install_hint() {
+  case "$(vha_os_id)" in
+    fedora|rhel|centos|rocky|almalinux|ol|oracle)
+      printf 'dnf install -y epel-release fail2ban && systemctl enable --now fail2ban' ;;
+    alpine)
+      printf 'apk add --no-cache fail2ban && rc-update add fail2ban default && rc-service fail2ban start' ;;
+    *)
+      printf 'apt-get install -y fail2ban && systemctl enable --now fail2ban' ;;
+  esac
+}
+
+_fw_deny_hint() {
+  case "$1" in
+    ufw)       printf 'ufw default deny incoming && ufw --force enable' ;;
+    firewalld) printf 'firewall-cmd --permanent --set-target=DROP && firewall-cmd --reload' ;;
+    iptables)  printf 'iptables -P INPUT DROP && iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT' ;;
+    nftables)  printf "nft 'add rule inet filter input ct state established,related accept'  # then set 'policy drop' on the input chain in /etc/nftables.conf" ;;
+    *)         printf 'ufw default deny incoming && ufw --force enable' ;;
+  esac
+}
+
 check_firewall() {
   _fw_kind=""
   _fw_ufw=""
@@ -28,15 +97,21 @@ check_firewall() {
   fi
   if [ -z "$_fw_kind" ]; then
     _fw_nft=$(vha_cmd nft_ruleset nft list ruleset 2>/dev/null)
-    case "$_fw_nft" in
-      *"hook input"*"policy drop"*) _fw_kind="nftables" ;;
-    esac
+    if [ -n "$_fw_nft" ] && _fw_nft_input_drop "$_fw_nft"; then
+      _fw_kind="nftables"
+    fi
   fi
-  if [ -z "$_fw_kind" ]; then
+  _fw_ipt_drop=0
+  if [ -z "$_fw_kind" ] || [ "$_fw_kind" = "iptables" ]; then
     _fw_ipt=$(vha_cmd iptables_s iptables -S 2>/dev/null)
-    case "$_fw_ipt" in
-      *"-P INPUT DROP"*|*"-P INPUT REJECT"*) _fw_kind="iptables" ;;
-    esac
+    _fw_ipt_rc=$?
+    if [ "$_fw_ipt_rc" -eq 0 ]; then
+      if _fw_ipt_last_drop "$_fw_ipt"; then _fw_ipt_drop=1; fi
+      case "$_fw_ipt" in
+        *"-P INPUT DROP"*|*"-P INPUT REJECT"*|*"-P INPUT ACCEPT"*)
+          [ -z "$_fw_kind" ] && _fw_kind="iptables" ;;
+      esac
+    fi
   fi
 
   _fw_label=${_fw_kind:-"no firewall"}
@@ -51,7 +126,7 @@ check_firewall() {
       vha_pass FW-001 FW HIGH "An active host firewall is present" "active firewall: $_fw_kind"
     else
       vha_fail FW-001 FW HIGH "An active host firewall is present" "no active host firewall detected" \
-        "apt-get install -y ufw && ufw default deny incoming && ufw default allow outgoing && ufw allow 22/tcp && ufw --force enable"
+        "$(_fw_install_hint)"
     fi
 
     # FW-002 inbound policy
@@ -71,18 +146,17 @@ check_firewall() {
         esac
         ;;
       nftables)
-        case "$_fw_nft" in
-          *"hook input"*"policy drop"*) _fw_policy="deny" ;;
-          *)                            _fw_policy="unknown" ;;
-        esac
+        if _fw_nft_input_drop "$_fw_nft"; then _fw_policy="deny"; else _fw_policy="unknown"; fi
         ;;
       iptables)
         case "$_fw_ipt" in
           *"-P INPUT DROP"*)   _fw_policy="deny" ;;
           *"-P INPUT REJECT"*) _fw_policy="reject" ;;
-          *"-P INPUT ACCEPT"*) _fw_policy="accept" ;;
-          *)                   _fw_policy="unknown" ;;
+          *)                   _fw_policy="accept" ;;
         esac
+        # Trailing reject/drop rule is an effective default-deny policy even
+        # when the chain policy itself is ACCEPT.
+        [ "$_fw_ipt_drop" -eq 1 ] && _fw_policy="deny"
         ;;
     esac
     case "$_fw_policy" in
@@ -92,10 +166,10 @@ check_firewall() {
         vha_pass FW-002 FW HIGH "Firewall default inbound policy is deny" "default inbound: reject ($_fw_label)" ;;
       accept)
         vha_fail FW-002 FW HIGH "Firewall default inbound policy is deny" "default inbound: allow ($_fw_label)" \
-          "ufw default deny incoming && ufw --force enable" ;;
+          "$(_fw_deny_hint "$_fw_kind")" ;;
       *)
         vha_warn FW-002 FW HIGH "Firewall default inbound policy is deny" "could not determine inbound policy ($_fw_label)" \
-          "ufw default deny incoming" ;;
+          "$(_fw_deny_hint "$_fw_kind")" ;;
     esac
 
     # FW-003 SSH explicitly allowed
@@ -131,35 +205,44 @@ check_firewall() {
     fi
   fi
 
-  # FW-004 brute-force protection
-  if [ -n "$VHA_FIXTURES" ] || vha_is_root; then
-    _fw_f2=$(vha_cmd fail2ban_status fail2ban-client status 2>/dev/null); _fw_f2_rc=$?
-    if [ "$_fw_f2_rc" -eq 0 ]; then
-      case "$_fw_f2" in
-        *"Jail list:"*)
-          if printf '%s\n' "$_fw_f2" | grep -q 'Jail list:[[:space:]]*[A-Za-z0-9]'; then
-            vha_pass FW-004 FW MEDIUM "Brute-force protection (fail2ban/sshguard) is active" \
-              "fail2ban running with at least one jail"
-          else
-            vha_warn FW-004 FW MEDIUM "Brute-force protection (fail2ban/sshguard) is active" \
-              "fail2ban installed but no jail is enabled" \
-              "printf '[sshd]\nenabled = true\n' > /etc/fail2ban/jail.d/sshd.local && systemctl restart fail2ban"
-          fi ;;
-        *)
+  # FW-004 brute-force protection (fail2ban, sshguard or crowdsec)
+  _fw_f2=$(vha_cmd fail2ban_status fail2ban-client status 2>/dev/null); _fw_f2_rc=$?
+  if [ "$_fw_f2_rc" -eq 0 ]; then
+    case "$_fw_f2" in
+      *"Jail list:"*)
+        if printf '%s\n' "$_fw_f2" | grep -q 'Jail list:[[:space:]]*[A-Za-z0-9]'; then
+          vha_pass FW-004 FW MEDIUM "Brute-force protection (fail2ban/sshguard) is active" \
+            "fail2ban running with at least one jail"
+        else
           vha_warn FW-004 FW MEDIUM "Brute-force protection (fail2ban/sshguard) is active" \
-            "fail2ban/sshguard not detected" \
-            "apt-get install -y fail2ban && systemctl enable --now fail2ban" ;;
-      esac
-    elif [ -n "$VHA_FIXTURES" ]; then
-      vha_warn FW-004 FW MEDIUM "Brute-force protection (fail2ban/sshguard) is active" \
-        "fail2ban/sshguard not detected" \
-        "apt-get install -y fail2ban && systemctl enable --now fail2ban"
-    else
-      vha_skip FW-004 FW MEDIUM "Brute-force protection (fail2ban/sshguard) is active" \
-        "fail2ban/sshguard not installed or not queryable"
-    fi
+            "fail2ban installed but no jail is enabled" \
+            "printf '[sshd]\nenabled = true\n' > /etc/fail2ban/jail.d/sshd.local && systemctl restart fail2ban"
+        fi ;;
+      *)
+        vha_warn FW-004 FW MEDIUM "Brute-force protection (fail2ban/sshguard) is active" \
+          "fail2ban produced unexpected output" \
+          "systemctl restart fail2ban && fail2ban-client status" ;;
+    esac
   else
-    vha_skip FW-004 FW MEDIUM "Brute-force protection (fail2ban/sshguard) is active" \
-      "requires root to query fail2ban"
+    # sshguard/crowdsec may guard the host without fail2ban.
+    _fw_sg=$(vha_cmd sshguard_ps pgrep -x sshguard 2>/dev/null); _fw_sg_rc=$?
+    _fw_cs=$(vha_cmd crowdsec_ps pgrep -x crowdsec 2>/dev/null); _fw_cs_rc=$?
+    if [ "$_fw_sg_rc" -eq 0 ] && [ -n "$_fw_sg" ]; then
+      vha_pass FW-004 FW MEDIUM "Brute-force protection (fail2ban/sshguard) is active" "sshguard is running"
+    elif [ "$_fw_cs_rc" -eq 0 ] && [ -n "$_fw_cs" ]; then
+      vha_pass FW-004 FW MEDIUM "Brute-force protection (fail2ban/sshguard) is active" "crowdsec is running"
+    elif vha_path /etc/fail2ban/jail.conf >/dev/null 2>&1 || vha_path /etc/fail2ban/jail.local >/dev/null 2>&1; then
+      vha_warn FW-004 FW MEDIUM "Brute-force protection (fail2ban/sshguard) is active" \
+        "fail2ban is installed but not running or not queryable" \
+        "systemctl enable --now fail2ban && systemctl restart fail2ban"
+    elif vha_path /etc/sshguard/sshguard.conf >/dev/null 2>&1 || vha_path /usr/local/etc/sshguard/sshguard.conf >/dev/null 2>&1; then
+      vha_warn FW-004 FW MEDIUM "Brute-force protection (fail2ban/sshguard) is active" \
+        "sshguard is configured but not running or not queryable" \
+        "systemctl enable --now sshguard"
+    else
+      vha_warn FW-004 FW MEDIUM "Brute-force protection (fail2ban/sshguard) is active" \
+        "fail2ban/sshguard/crowdsec not detected" \
+        "$(_fw_f2_install_hint)"
+    fi
   fi
 }

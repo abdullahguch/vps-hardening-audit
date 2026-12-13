@@ -1,12 +1,17 @@
 # vps-hardening-audit
 
-**One command. 46 security checks. Zero installs.**
+**One command. 60 security checks. Zero installs.**
 
+[![CI](https://github.com/abdullahguch/vps-hardening-audit/actions/workflows/ci.yml/badge.svg)](https://github.com/abdullahguch/vps-hardening-audit/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/abdullahguch/vps-hardening-audit)](https://github.com/abdullahguch/vps-hardening-audit/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ff69b4?logo=github)](https://github.com/sponsors/abdullahguch)
 
 A strictly read-only security and configuration audit for Linux VPS and self-hosted
 hosts. It tells you what is wrong, how bad it is, and the exact command or config
 snippet that fixes it — without touching a single file on the machine.
+
+![vps-hardening-audit demo: vulnerable host vs hardened host](docs/demo.svg)
 
 ## See it in action
 
@@ -14,42 +19,39 @@ Same command, two hosts. First a neglected VPS — findings with evidence and a
 copy-pasteable fix, exit code `2`:
 
 ```console
-$ sudo ./vps-hardening-audit.sh --only SSH,FS
+$ ./vps-hardening-audit.sh --only SSH,FS
 
-vps-hardening-audit v1.0.0
+vps-hardening-audit v0.2.0
 Host: vulnerable-vps | OS: Ubuntu 20.04.6 LTS | Kernel: 5.15.0-88-generic | Running as: regular user
-Mode: read-only audit | Checks: 20 | 2026-12-12T14:11:31Z
+Mode: read-only audit | Checks: 25 | 2026-12-13T12:04:17Z
 
 PASS  SSH-001   SSH daemon configuration file present (MEDIUM)
 FAIL  SSH-002   Root login over SSH is restricted (HIGH)
       evidence: PermitRootLogin yes
-      remediate: sed -i 's/^#*PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config && sshd -t && systemctl reload sshd
+      remediate: printf '%s\n' 'PermitRootLogin prohibit-password' > /etc/ssh/sshd_config.d/00-hardening-root-login.conf && { grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config || sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config; } && sshd -t && { systemctl reload ssh 2>/dev/null || systemctl reload sshd; }
 FAIL  SSH-003   SSH password authentication is disabled (HIGH)
       evidence: PasswordAuthentication yes
-      remediate: sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config && sshd -t && systemctl reload sshd
-FAIL  SSH-004   SSH empty passwords are rejected (CRITICAL)
-      evidence: PermitEmptyPasswords yes
-      remediate: sed -i 's/^#*PermitEmptyPasswords.*/PermitEmptyPasswords no/' /etc/ssh/sshd_config && sshd -t && systemctl reload sshd
-...
-FAIL  FS-001    /etc/shadow permissions are restrictive (CRITICAL)
-      evidence: /etc/shadow mode 644 owner root
-      remediate: chown root:shadow /etc/shadow && chmod 640 /etc/shadow
-FAIL  FS-004    sudoers configuration is locked down (HIGH)
-      evidence: insecure: /etc/sudoers(mode 666); /etc/sudoers.d/90-cloud-init(mode 666);
-      remediate: chown -R root:root /etc/sudoers /etc/sudoers.d && chmod 440 /etc/sudoers && chmod 440 /etc/sudoers.d/*
+FAIL  FS-009    No non-root accounts have UID 0 (CRITICAL)
+      evidence: non-root UID 0 account(s): backup
+FAIL  FS-010    No accounts have empty passwords (CRITICAL)
+      evidence: account(s) with an empty password field: ubuntu
+FAIL  FS-012    sudoers does not grant blanket NOPASSWD (HIGH)
+      evidence: NOPASSWD:ALL in: /etc/sudoers.d/90-cloud-init
+FAIL  FS-013    Docker socket and docker group are restricted (HIGH)
+      evidence: /var/run/docker.sock mode 666 is group/other-writable
 
-Summary  20 checks  |  PASS 3  WARN 5  FAIL 12  SKIP 0
-Score   19/100 (grade F)
+Summary  25 checks  |  PASS 3  WARN 5  FAIL 17  SKIP 0
+Score   13/100 (grade F)
 ```
 
 The same command after remediation — exit code `0`:
 
 ```console
-$ sudo ./vps-hardening-audit.sh --only SSH,FS
+$ ./vps-hardening-audit.sh --only SSH,FS
 
-vps-hardening-audit v1.0.0
+vps-hardening-audit v0.2.0
 Host: hardened-vps | OS: Ubuntu 24.04.1 LTS | Kernel: 6.8.0-45-generic | Running as: regular user
-Mode: read-only audit | Checks: 20 | 2026-12-12T14:11:31Z
+Mode: read-only audit | Checks: 25 | 2026-12-13T12:04:17Z
 
 PASS  SSH-001   SSH daemon configuration file present (MEDIUM)
 PASS  SSH-002   Root login over SSH is restricted (HIGH)
@@ -57,17 +59,19 @@ PASS  SSH-003   SSH password authentication is disabled (HIGH)
 PASS  SSH-004   SSH empty passwords are rejected (CRITICAL)
 ...
 PASS  FS-001    /etc/shadow permissions are restrictive (CRITICAL)
-PASS  FS-004    sudoers configuration is locked down (HIGH)
-PASS  FS-006    /tmp is sticky and not freely writable (MEDIUM)
-PASS  FS-008    Cron configuration is not writable by non-root (MEDIUM)
+PASS  FS-009    No non-root accounts have UID 0 (CRITICAL)
+PASS  FS-010    No accounts have empty passwords (CRITICAL)
+PASS  FS-011    Password aging policy is enforced (MEDIUM)
+PASS  FS-012    sudoers does not grant blanket NOPASSWD (HIGH)
+PASS  FS-013    Docker socket and docker group are restricted (HIGH)
 
-Summary  20 checks  |  PASS 20  WARN 0  FAIL 0  SKIP 0
+Summary  25 checks  |  PASS 25  WARN 0  FAIL 0  SKIP 0
 Score   100/100 (grade A)
 ```
 
 Both outputs are reproducible from the fixture hosts in `tests/fixtures/`
 (`vulnerable_host` and `hardened_host`), which is exactly what the test suite
-asserts against.
+asserts against. The demo image above is rendered from these outputs.
 
 ## Why
 
@@ -86,14 +90,23 @@ script:
 - **Composable reports.** Human-friendly colorized output or stable JSON for
   dashboards, ticketing, and regression tracking.
 
+### How this differs from Lynis
+
+`vps-hardening-audit` is not a replacement for Lynis or OpenSCAP, and it does
+not try to be. It is a narrow, fast first pass you can run on any VPS without
+installing anything: one file, no dependencies, and a copy-pasteable fix for
+every finding. When you need deep compliance profiles, plugin ecosystems or
+audit trails, run Lynis as well.
+
 ## Quick start
 
 ### Single file (recommended)
 
-The repository ships a pre-built standalone script in `dist/`:
+Releases are pinned to a tag and published with a SHA256 checksum:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/abdullahguch/vps-hardening-audit/main/dist/vps-hardening-audit.sh
+curl -fsSLO https://raw.githubusercontent.com/abdullahguch/vps-hardening-audit/v0.2.0/dist/vps-hardening-audit.sh
+echo "8aa0ae4eb0e6cb7943228ec50caff6ecc3f8decfa65f06ae006db9c612f12763  vps-hardening-audit.sh" | sha256sum -c -
 less vps-hardening-audit.sh          # audit the auditor, it is read-only
 sudo sh vps-hardening-audit.sh
 ```
@@ -101,9 +114,13 @@ sudo sh vps-hardening-audit.sh
 Or stream it directly (review first if you prefer):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/abdullahguch/vps-hardening-audit/main/dist/vps-hardening-audit.sh \
+curl -fsSL https://raw.githubusercontent.com/abdullahguch/vps-hardening-audit/v0.2.0/dist/vps-hardening-audit.sh \
   | sudo sh -s -- --json --output /tmp/audit.json
 ```
+
+The `main` branch URL also works and always tracks the latest development
+build, but pinning to a tag makes upgrades deliberate:
+`https://raw.githubusercontent.com/abdullahguch/vps-hardening-audit/main/dist/vps-hardening-audit.sh`
 
 ### From a clone
 
@@ -162,13 +179,13 @@ sudo ./bin/vps-hardening-audit --json --output - | curl -fsS -X POST \
 | Module | IDs | Focus |
 | --- | --- | --- |
 | SSH | `SSH-001`–`SSH-012` | sshd configuration, password auth, root login, host key modes |
-| Firewall | `FW-001`–`FW-004` | UFW / firewalld / nftables / iptables posture, SSH exposure, fail2ban |
-| Network | `NET-001`–`NET-004` | publicly bound sockets, legacy admin ports, databases/caches, dev ports |
-| Updates | `UPD-001`–`UPD-004` | unattended upgrades, security origin, pending patches, reboot marker |
-| Filesystem | `FS-001`–`FS-008` | shadow/passwd/group, sudoers, `/root`, `/tmp`, world-writable `/etc`, cron |
-| Kernel | `SYS-001`–`SYS-011` | ASLR, SYN cookies, rp_filter, redirects, source routing, suid dumps |
+| Firewall | `FW-001`–`FW-004` | UFW / firewalld / nftables / iptables posture, SSH exposure, brute-force protection |
+| Network | `NET-001`–`NET-004` | wildcard and public-IP sockets, legacy admin ports, databases/caches, dev ports |
+| Updates | `UPD-001`–`UPD-004` | apt/unattended-upgrades, dnf-automatic, apk, pending patches, reboot marker |
+| Filesystem | `FS-001`–`FS-013` | shadow/passwd/group, sudoers/NOPASSWD, `/root`, `/tmp`, world-writable `/etc`, cron, UID 0, empty passwords, password aging, Docker |
+| Kernel | `SYS-001`–`SYS-020` | ASLR, SYN cookies, rp_filter, redirects, IPv6, protected links, dmesg/kptr, ptrace, auditd, SELinux/AppArmor |
 | Web/TLS | `WEB-001` | certificate validity (14-day warning, 7-day failure) |
-| DNS | `DNS-001`–`DNS-002` | SPF `-all`, DMARC `p=quarantine|reject` |
+| DNS | `DNS-001`–`DNS-002` | SPF `-all`, DMARC `p=quarantine` / `p=reject` |
 
 <details>
 <summary><strong>Full check catalog</strong> (also available with <code>--list-checks</code>)</summary>
@@ -207,6 +224,11 @@ sudo ./bin/vps-hardening-audit --json --output - | curl -fsS -X POST \
 | FS-006 | MEDIUM | /tmp is sticky and not freely writable |
 | FS-007 | HIGH | No world-writable files under /etc |
 | FS-008 | MEDIUM | Cron configuration is not writable by non-root |
+| FS-009 | CRITICAL | No non-root accounts have UID 0 |
+| FS-010 | CRITICAL | No accounts have empty passwords |
+| FS-011 | MEDIUM | Password aging policy is enforced |
+| FS-012 | HIGH | sudoers does not grant blanket NOPASSWD |
+| FS-013 | HIGH | Docker socket and docker group are restricted |
 | SYS-001 | MEDIUM | ASLR is enabled (randomize_va_space=2) |
 | SYS-002 | HIGH | TCP SYN cookies are enabled |
 | SYS-003 | MEDIUM | Reverse path filtering is enabled |
@@ -218,6 +240,15 @@ sudo ./bin/vps-hardening-audit --json --output - | curl -fsS -X POST \
 | SYS-009 | LOW | Martian packet logging is enabled |
 | SYS-010 | MEDIUM | Core dumps for setuid programs are disabled |
 | SYS-011 | LOW | Hardlinks to protected files are restricted |
+| SYS-012 | MEDIUM | IPv6 redirects are not accepted |
+| SYS-013 | MEDIUM | IPv6 source-routed packets are rejected |
+| SYS-014 | LOW | Symlinks in world-writable directories are protected |
+| SYS-015 | LOW | Regular files in world-writable directories are protected |
+| SYS-016 | LOW | Kernel ring buffer is restricted to root |
+| SYS-017 | LOW | Kernel pointers are hidden from unprivileged users |
+| SYS-018 | MEDIUM | ptrace is restricted to descendants |
+| SYS-019 | MEDIUM | auditd is installed with audit rules |
+| SYS-020 | HIGH | A mandatory access control framework is enforcing |
 | WEB-001 | HIGH | TLS certificate is valid for at least 14 days |
 | DNS-001 | MEDIUM | SPF record is published and enforcing |
 | DNS-002 | MEDIUM | DMARC record is published and enforcing |
@@ -262,9 +293,9 @@ sudo ./vps-hardening-audit.sh --json -o /var/log/audit.json || \
 ```json
 {
   "tool": "vps-hardening-audit",
-  "version": "1.0.0",
+  "version": "0.2.0",
   "schema_version": 1,
-  "generated_at": "2026-12-12T13:39:27Z",
+  "generated_at": "2026-12-13T12:04:17Z",
   "read_only": true,
   "fixtures": false,
   "host": {
@@ -275,23 +306,23 @@ sudo ./vps-hardening-audit.sh --json -o /var/log/audit.json || \
     "is_root": true
   },
   "summary": {
-    "total": 46,
-    "pass": 41,
-    "warn": 2,
-    "fail": 3,
-    "skip": 0,
-    "score": 72,
-    "grade": "C"
+    "total": 60,
+    "pass": 53,
+    "warn": 4,
+    "fail": 2,
+    "skip": 1,
+    "score": 88,
+    "grade": "B"
   },
   "checks": [
     {
-      "id": "SSH-002",
-      "category": "SSH",
-      "severity": "HIGH",
+      "id": "FS-009",
+      "category": "FS",
+      "severity": "CRITICAL",
       "status": "FAIL",
-      "title": "Root login over SSH is restricted",
-      "evidence": "PermitRootLogin yes",
-      "remediation": "sed -i 's/^#*PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config && sshd -t && systemctl reload sshd"
+      "title": "No non-root accounts have UID 0",
+      "evidence": "non-root UID 0 account(s): backup",
+      "remediation": "usermod -u <new-uid> <account>  # or delete the account after migrating its files"
     }
   ]
 }
@@ -309,7 +340,8 @@ added; consumers should ignore them.
 - It writes only to stdout/stderr, or to the single path passed with
   `--output`.
 - Commands it runs are read-only: `ufw status`, `iptables -S`, `nft list
-  ruleset`, `ss -tuln`, `apt list --upgradable`, `fail2ban-client status`,
+  ruleset`, `ss -tuln`, `apt list --upgradable`, `dnf updateinfo list`, `apk
+  version -l`, `fail2ban-client status`, `sshd -T` (root only), `pgrep`,
   `sysctl`/`/proc/sys` reads, `openssl s_client` (with `--with-network`), `dig`.
 - Fixture mode (`--fixtures`) never falls back to the real host for file
   contents or command output, so tests are hermetic.
@@ -322,18 +354,40 @@ remediation yourself, then re-run to confirm the score improved.
 ## Supported platforms
 
 - Debian, Ubuntu and derivatives (apt/unattended-upgrades aware)
-- RHEL, AlmaLinux, Rocky, Fedora (firewalld/nftables/iptables aware)
-- Alpine and other BusyBox environments (POSIX `sh`, no bashisms)
-- Generic Linux hosts via `/proc`, `ss` or `netstat`
+- RHEL, AlmaLinux, Rocky, Fedora (dnf-automatic, firewalld/nftables/iptables aware)
+- Alpine and other BusyBox environments (apk/periodic aware, POSIX `sh`, no bashisms)
+- Generic Linux hosts via `/proc`, `/sys`, `ss` or `netstat`
 - macOS for development/testing (fixtures and live smoke tests)
 
 Optional binaries (`ufw`, `nft`, `firewall-cmd`, `ss`, `openssl`, `dig`,
 `fail2ban-client`) unlock additional checks; absence is handled gracefully.
 
+## FAQ
+
+### My cloud provider has a firewall. Why does FW-001 fail?
+
+Hetzner Cloud Firewalls, AWS security groups and similar services filter
+traffic before it reaches the VM. They are invisible from inside the guest, so
+FW-001 ("an active **host** firewall is present") can be an expected finding
+when no in-guest firewall is running. Keep the host firewall too: cloud rules
+do not follow a snapshot to another provider, and private-network or
+container-to-host traffic may bypass them.
+
+Other findings are not excused by a cloud firewall. SSH configuration, file
+permissions, sysctl values, password policy and pending patches live inside the
+VM and are still scored.
+
+### Why does the score differ from the number of failures?
+
+Scoring is normalised against the checks that actually applied, and weighted by
+severity (see below). A single HIGH finding on a host with many optional checks
+skipped will not produce the same score as the same finding on a host where
+every check ran.
+
 ## Development
 
 ```sh
-# Run the full suite (71 assertions, no external test framework)
+# Run the full suite (103 assertions, no external test framework)
 sh tests/run_tests.sh
 
 # Lint
@@ -381,7 +435,8 @@ container job to prove BusyBox compatibility.
 
 ## Contributing
 
-Issues and pull requests are welcome. Please keep the project's constraints:
+Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md)
+for the full workflow and keep the project's constraints:
 
 1. POSIX `sh` only — no bashisms, no new runtime dependencies.
 2. Read-only — no remediation execution, ever.
@@ -392,3 +447,5 @@ Issues and pull requests are welcome. Please keep the project's constraints:
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+Security reports: see [SECURITY.md](SECURITY.md).

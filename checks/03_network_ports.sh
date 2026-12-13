@@ -1,13 +1,32 @@
 #!/usr/bin/env sh
-# checks/03_network_ports.sh - publicly bound listening sockets.
+# checks/03_network_ports.sh - publicly reachable listening sockets.
 #
 # Parses ss(8) output (or netstat(8) as a fallback) and reports sockets bound
-# to wildcard addresses (0.0.0.0 / [::] / *). No connections are opened.
+# to wildcard addresses (0.0.0.0 / [::] / *) as well as sockets bound directly
+# to a public IP. Loopback, RFC1918/CGNAT, link-local and IPv6 ULA addresses
+# are not considered public. No connections are opened.
 
 _ports_public() {
   printf '%s\n' "$1" | awk '
-    function iswild(a) {
-      return a ~ /^(0\.0\.0\.0|\[::\]|::|\*):/
+    function ispublic(a,   host) {
+      host = a
+      sub(/:[0-9]+$/, "", host)
+      gsub(/^\[/, "", host)
+      gsub(/\]$/, "", host)
+      if (host == "0.0.0.0" || host == "::" || host == "*") return 1
+      if (host ~ /^127\./) return 0
+      if (host ~ /^10\./) return 0
+      if (host ~ /^192\.168\./) return 0
+      if (host ~ /^172\.(1[6-9]|2[0-9]|3[01])\./) return 0
+      if (host ~ /^169\.254\./) return 0
+      if (host ~ /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./) return 0
+      if (host ~ /^(22[4-9]|23[0-9])\./) return 0
+      if (host ~ /^255\./) return 0
+      if (host == "::1") return 0
+      if (host ~ /^fe80:/) return 0
+      if (host ~ /^f[cd][0-9a-f][0-9a-f]:/) return 0
+      if (host ~ /^::ffff:127\./) return 0
+      return 1
     }
     {
       proto = tolower($1)
@@ -19,7 +38,7 @@ _ports_public() {
         if ($i ~ /:[0-9]+$/ && $i !~ /:\*$/) { addr = $i; break }
       }
       if (addr == "") next
-      if (!iswild(addr)) next
+      if (!ispublic(addr)) next
       port = addr
       sub(/.*:/, "", port)
       key = port "/" proto
@@ -67,7 +86,7 @@ check_network_ports() {
     while IFS=' ' read -r _np_port _np_proto _np_addr; do
       [ -n "$_np_port" ] || continue
       _np_count=$((_np_count + 1))
-      _np_inventory="$_np_inventory $_np_port/$_np_proto"
+      _np_inventory="$_np_inventory $_np_port/$_np_proto($_np_addr)"
       case "$(_ports_classify "$_np_port")" in
         legacy) _np_legacy="$_np_legacy $_np_port/$_np_proto" ;;
         data)   _np_data="$_np_data $_np_port/$_np_proto" ;;
@@ -79,7 +98,8 @@ EOF
   fi
 
   if [ "$_np_count" -eq 0 ]; then
-    vha_pass NET-001 NET LOW "Public listening socket inventory" "no public TCP/UDP listeners bound to wildcard addresses"
+    vha_pass NET-001 NET LOW "Public listening socket inventory" \
+      "no public TCP/UDP listeners bound to wildcard or public addresses"
   else
     vha_pass NET-001 NET LOW "Public listening socket inventory" \
       "$_np_count public listener(s):$(printf '%s' "$_np_inventory" | cut -c1-400)"

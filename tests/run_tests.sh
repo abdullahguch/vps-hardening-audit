@@ -19,7 +19,7 @@ BUILD="$ROOT/scripts/build-single-file.sh"
 WORK="${TMPDIR:-/tmp}/vps-hardening-audit-tests.$$"
 rm -rf "$WORK"
 mkdir -p "$WORK"
-# shellcheck disable=SC2329  # invoked indirectly by trap
+# shellcheck disable=SC2317,SC2329  # invoked indirectly by trap
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT HUP INT TERM
 
@@ -132,14 +132,14 @@ assert_contains "$_out" "EXIT CODES" "--help documents exit codes"
 
 _out=$("$BIN" --version 2>&1); _rc=$?
 assert_eq "$_rc" "0" "--version exits 0"
-assert_contains "$_out" "vps-hardening-audit 1.0.0" "--version prints the version"
+assert_contains "$_out" "vps-hardening-audit 0.2.0" "--version prints the version"
 
 _out=$("$BIN" --list-checks 2>&1); _rc=$?
 assert_eq "$_rc" "0" "--list-checks exits 0"
 assert_contains "$_out" "SSH-001" "--list-checks lists SSH checks"
 assert_contains "$_out" "DNS-002" "--list-checks lists network checks"
 _catalog_count=$(printf '%s\n' "$_out" | awk 'NR>1 && NF>0' | wc -l | tr -d ' ')
-assert_eq "$_catalog_count" "46" "--list-checks catalog has 46 checks"
+assert_eq "$_catalog_count" "60" "--list-checks catalog has 60 checks"
 
 _out=$("$BIN" --definitely-not-an-option 2>&1); _rc=$?
 assert_eq "$_rc" "64" "unknown option exits 64"
@@ -168,7 +168,7 @@ assert_eq "$_rc" "0" "hardened host JSON exits 0"
 assert_json_valid "$WORK/hardened.json" "hardened JSON is valid"
 assert_eq "$(json_field "$WORK/hardened.json" fail)" "0" "hardened JSON fail count is 0"
 assert_eq "$(json_field "$WORK/hardened.json" score)" "100" "hardened JSON score is 100"
-assert_eq "$(json_field "$WORK/hardened.json" total)" "46" "hardened JSON has 46 checks"
+assert_eq "$(json_field "$WORK/hardened.json" total)" "60" "hardened JSON has 60 checks"
 
 # ---------------------------------------------------------------------------
 # Vulnerable host
@@ -180,6 +180,16 @@ assert_contains "$_out" "FAIL  SSH-002" "vulnerable host flags root SSH login"
 assert_contains "$_out" "FAIL  SSH-003" "vulnerable host flags password SSH auth"
 assert_contains "$_out" "FAIL  FS-001" "vulnerable host flags /etc/shadow permissions"
 assert_contains "$_out" "FAIL  UPD-003" "vulnerable host flags pending security updates"
+assert_contains "$_out" "FAIL  FS-009" "vulnerable host flags duplicate UID 0 accounts"
+assert_contains "$_out" "FAIL  FS-010" "vulnerable host flags empty password accounts"
+assert_contains "$_out" "FAIL  FS-011" "vulnerable host flags weak password aging"
+assert_contains "$_out" "FAIL  FS-012" "vulnerable host flags NOPASSWD:ALL"
+assert_contains "$_out" "FAIL  FS-013" "vulnerable host flags docker socket exposure"
+assert_contains "$_out" "WARN  SYS-008" "vulnerable host warns (not fails) on ip_forward"
+assert_contains "$_out" "FAIL  SYS-002" "vulnerable host flags SYN cookies"
+assert_contains "$_out" "WARN  SYS-020" "vulnerable host warns about disabled MAC"
+assert_contains "$_out" "WARN  NET-004" "vulnerable host flags a public-IP dev listener"
+assert_contains "$_out" "WARN  FW-004" "vulnerable host warns about missing brute-force protection"
 
 "$BIN" --fixtures "$VULNERABLE" --json > "$WORK/vulnerable.json" 2>/dev/null
 assert_json_valid "$WORK/vulnerable.json" "vulnerable JSON is valid"
@@ -248,6 +258,120 @@ if cmp -s "$WORK/emitted.ids" "$WORK/catalog.ids"; then
 else
   fail_test "emitted check IDs match the catalog" "$(diff "$WORK/catalog.ids" "$WORK/emitted.ids" 2>&1 | head -n 5)"
 fi
+
+# ---------------------------------------------------------------------------
+# SSH effective-configuration parsing
+# ---------------------------------------------------------------------------
+
+cp -R "$HARDENED" "$WORK/ssh_quote"
+sed 's/^PermitRootLogin no$/PermitRootLogin "no"/' \
+  "$WORK/ssh_quote/root/etc/ssh/sshd_config" > "$WORK/ssh_quote.conf"
+mv "$WORK/ssh_quote.conf" "$WORK/ssh_quote/root/etc/ssh/sshd_config"
+_out=$("$BIN" --fixtures "$WORK/ssh_quote" --only SSH --no-color 2>&1)
+assert_contains "$_out" "PASS  SSH-002" "quoted SSH values are parsed"
+
+cp -R "$HARDENED" "$WORK/ssh_noinc"
+grep -v '^Include ' "$WORK/ssh_noinc/root/etc/ssh/sshd_config" > "$WORK/ssh_noinc.conf"
+mv "$WORK/ssh_noinc.conf" "$WORK/ssh_noinc/root/etc/ssh/sshd_config"
+_out=$("$BIN" --fixtures "$WORK/ssh_noinc" --only SSH --no-color 2>&1)
+assert_contains "$_out" "WARN  SSH-012" "drop-ins are ignored when Include is absent"
+
+cp -R "$HARDENED" "$WORK/ssh_alias"
+printf 'ChallengeResponseAuthentication no\n' > "$WORK/ssh_alias/root/etc/ssh/sshd_config.d/10-hardening.conf"
+_out=$("$BIN" --fixtures "$WORK/ssh_alias" --only SSH --no-color 2>&1)
+assert_contains "$_out" "PASS  SSH-012" "ChallengeResponseAuthentication is treated as an alias"
+
+_out=$("$BIN" --fixtures "$VULNERABLE" --only SSH --no-color 2>&1)
+assert_contains "$_out" "/etc/ssh/sshd_config.d/00-hardening-root-login.conf" "SSH remediation writes a drop-in"
+assert_contains "$_out" "systemctl reload ssh 2>/dev/null || systemctl reload sshd" "SSH remediation reloads ssh or sshd"
+
+# ---------------------------------------------------------------------------
+# Firewall backends
+# ---------------------------------------------------------------------------
+
+cp -R "$HARDENED" "$WORK/fw_ipt"
+rm -f "$WORK/fw_ipt/cmd/ufw_status.out"
+cat > "$WORK/fw_ipt/cmd/iptables_s.out" <<'EOF'
+-P INPUT ACCEPT
+-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT
+-A INPUT -j DROP
+EOF
+_out=$("$BIN" --fixtures "$WORK/fw_ipt" --only FW --no-color 2>&1)
+assert_contains "$_out" "PASS  FW-001" "iptables with a trailing DROP counts as active"
+assert_contains "$_out" "PASS  FW-002" "iptables trailing DROP counts as default deny"
+
+cp -R "$HARDENED" "$WORK/fw_nft_forward"
+rm -f "$WORK/fw_nft_forward/cmd/ufw_status.out"
+cat > "$WORK/fw_nft_forward/cmd/nft_ruleset.out" <<'EOF'
+table inet filter {
+	chain input {
+		type filter hook input priority filter; policy accept;
+	}
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+	}
+}
+EOF
+_out=$("$BIN" --fixtures "$WORK/fw_nft_forward" --only FW --no-color 2>&1)
+assert_contains "$_out" "FAIL  FW-001" "nft accept on input is not an active firewall"
+assert_contains "$_out" "FAIL  FW-002" "nft policy drop on another chain is not inbound deny"
+
+cp -R "$HARDENED" "$WORK/fw_nft_input"
+rm -f "$WORK/fw_nft_input/cmd/ufw_status.out"
+cat > "$WORK/fw_nft_input/cmd/nft_ruleset.out" <<'EOF'
+table inet filter {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		tcp dport 22 accept
+	}
+}
+EOF
+_out=$("$BIN" --fixtures "$WORK/fw_nft_input" --only FW --no-color 2>&1)
+assert_contains "$_out" "PASS  FW-001" "nft input-chain drop is detected"
+assert_contains "$_out" "PASS  FW-002" "nft input-chain policy drop is default deny"
+
+# ---------------------------------------------------------------------------
+# Update backends (dnf-automatic, apk)
+# ---------------------------------------------------------------------------
+
+cp -R "$HARDENED" "$WORK/upd_dnf"
+rm -rf "$WORK/upd_dnf/root/etc/apt"
+mkdir -p "$WORK/upd_dnf/root/etc/dnf"
+printf 'apply_updates = yes\nupgrade_type = security\n' > "$WORK/upd_dnf/root/etc/dnf/automatic.conf"
+: > "$WORK/upd_dnf/cmd/dnf_security.out"
+: > "$WORK/upd_dnf/cmd/needs_restarting.out"
+_out=$("$BIN" --fixtures "$WORK/upd_dnf" --only UPD --no-color 2>&1)
+assert_contains "$_out" "PASS  UPD-001" "dnf-automatic apply_updates is recognised"
+assert_contains "$_out" "PASS  UPD-002" "dnf-automatic security-only upgrades are recognised"
+assert_contains "$_out" "PASS  UPD-003" "dnf pending security updates are parsed"
+assert_contains "$_out" "PASS  UPD-004" "needs-restarting is honoured on dnf hosts"
+
+cp -R "$HARDENED" "$WORK/upd_apk"
+rm -rf "$WORK/upd_apk/root/etc/apt"
+mkdir -p "$WORK/upd_apk/root/etc/apk" "$WORK/upd_apk/root/etc/crontabs"
+printf 'https://dl-cdn.alpinelinux.org/alpine/latest-stable/main\n' > "$WORK/upd_apk/root/etc/apk/repositories"
+printf '0 4 * * * apk upgrade --available\n' > "$WORK/upd_apk/root/etc/crontabs/root"
+printf 'Installed: Available:\n' > "$WORK/upd_apk/cmd/apk_version.out"
+_out=$("$BIN" --fixtures "$WORK/upd_apk" --only UPD --no-color 2>&1)
+assert_contains "$_out" "PASS  UPD-001" "Alpine scheduled apk upgrade is recognised"
+assert_contains "$_out" "PASS  UPD-002" "Alpine repositories are recognised"
+assert_contains "$_out" "PASS  UPD-003" "apk pending updates are parsed"
+assert_contains "$_out" "SKIP  UPD-004" "Alpine reboot check is skipped explicitly"
+
+# ---------------------------------------------------------------------------
+# Additional filesystem/remediation checks
+# ---------------------------------------------------------------------------
+
+_out=$("$BIN" --fixtures "$VULNERABLE" --only SYS --no-color 2>&1)
+assert_contains "$_out" ">> /etc/sysctl.d/99-hardening.conf" "sysctl remediation appends instead of truncating"
+
+_out=$("$BIN" --fixtures "$HARDENED" --only NET --no-color 2>&1)
+assert_not_contains "$_out" "5432" "private-IP listeners are not reported as public"
+
+cp -R "$HARDENED" "$WORK/fs7_host"
+printf '/etc/world.txt\n' > "$WORK/fs7_host/cmd/find_world_writable.out"
+_out=$("$BIN" --fixtures "$WORK/fs7_host" --only FS --no-color 2>&1)
+assert_contains "$_out" "FAIL  FS-007" "world-writable find output is evaluated"
 
 # ---------------------------------------------------------------------------
 # Optional network checks

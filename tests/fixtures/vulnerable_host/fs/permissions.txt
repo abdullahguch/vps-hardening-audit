@@ -10,3 +10,4 @@
 /root 755 root
 /tmp 777 root
 /etc/ssh/ssh_host_ed25519_key 644 root
+/var/run/docker.sock 666 root
