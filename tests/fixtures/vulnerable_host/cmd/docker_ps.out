@@ -1,0 +1,4 @@
+NAMES     PORTS
+db        0.0.0.0:3306->3306/tcp, :::3306->3306/tcp
+panel     0.0.0.0:8080->8080/tcp, :::8080->8080/tcp
+metrics   6379/tcp

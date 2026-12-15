@@ -82,6 +82,21 @@ check_firewall() {
   _fw_fc_state=""
   _fw_fc_all=""
 
+  # Docker publishes container ports with its own DNAT rules in PREROUTING and
+  # FORWARD, ahead of ufw's INPUT rules, so a container port can stay reachable
+  # even when "ufw status" looks clean. Collect what is published on all
+  # interfaces; loopback-only publishes are harmless and are ignored.
+  _fw_dp_rc=127
+  _fw_dp=""
+  _fw_dpw=""
+  _fw_dp_raw=$(vha_cmd docker_ps docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null); _fw_dp_rc=$?
+  if [ "$_fw_dp_rc" -eq 0 ]; then
+    _fw_dpw=$(vha_docker_public_ports "$_fw_dp_raw" | awk '
+      $1 == "80" || $1 == "443" || $1 == "8443" { printf "%s/%s(%s) ", $1, $2, $4 }' | sed 's/[[:space:]]*$//')
+    _fw_dp=$(vha_docker_public_ports "$_fw_dp_raw" | awk '
+      $1 != "80" && $1 != "443" && $1 != "8443" { printf "%s/%s(%s) ", $1, $2, $4 }' | sed 's/[[:space:]]*$//')
+  fi
+
   _fw_ufw=$(vha_cmd ufw_status ufw status verbose 2>/dev/null); _fw_ufw_rc=$?
   if [ "$_fw_ufw_rc" -eq 0 ]; then
     case "$_fw_ufw" in
@@ -159,11 +174,13 @@ check_firewall() {
         [ "$_fw_ipt_drop" -eq 1 ] && _fw_policy="deny"
         ;;
     esac
+    _fw_dp_note=""
+    [ -n "$_fw_dp" ] && _fw_dp_note="; container port(s) bypass it: $_fw_dp (see FW-005)"
     case "$_fw_policy" in
       deny)
-        vha_pass FW-002 FW HIGH "Firewall default inbound policy is deny" "default inbound: deny ($_fw_label)" ;;
+        vha_pass FW-002 FW HIGH "Firewall default inbound policy is deny" "default inbound: deny ($_fw_label)$_fw_dp_note" ;;
       reject)
-        vha_pass FW-002 FW HIGH "Firewall default inbound policy is deny" "default inbound: reject ($_fw_label)" ;;
+        vha_pass FW-002 FW HIGH "Firewall default inbound policy is deny" "default inbound: reject ($_fw_label)$_fw_dp_note" ;;
       accept)
         vha_fail FW-002 FW HIGH "Firewall default inbound policy is deny" "default inbound: allow ($_fw_label)" \
           "$(_fw_deny_hint "$_fw_kind")" ;;
@@ -243,6 +260,37 @@ check_firewall() {
       vha_warn FW-004 FW MEDIUM "Brute-force protection (fail2ban/sshguard) is active" \
         "fail2ban/sshguard/crowdsec not detected" \
         "$(_fw_f2_install_hint)"
+    fi
+  fi
+
+  # FW-005 docker-published ports and the host firewall
+  #
+  # ufw writes its rules into the INPUT chain, but a published container port
+  # is DNAT'ed in nat PREROUTING and forwarded through FORWARD, so it never
+  # reaches those rules. DOCKER-USER is the supported hook for filtering such
+  # traffic before Docker's own ACCEPT rules.
+  if [ "$_fw_dp_rc" -ne 0 ]; then
+    vha_skip FW-005 FW HIGH "Container-published ports are subject to the host firewall" \
+      "docker is not installed or not queryable"
+  elif [ -z "$_fw_dp" ] && [ -z "$_fw_dpw" ]; then
+    vha_pass FW-005 FW HIGH "Container-published ports are subject to the host firewall" \
+      "no container port is published on 0.0.0.0 or ::"
+  elif [ -z "$_fw_dp" ]; then
+    vha_pass FW-005 FW HIGH "Container-published ports are subject to the host firewall" \
+      "only standard web port(s) are published on all interfaces: $_fw_dpw"
+  else
+    _fw_du=$(vha_cmd iptables_docker_user iptables -S DOCKER-USER 2>/dev/null); _fw_du_rc=$?
+    if [ "$_fw_du_rc" -ne 0 ]; then
+      vha_warn FW-005 FW HIGH "Container-published ports are subject to the host firewall" \
+        "container port(s) published on all interfaces: $_fw_dp; cannot read the DOCKER-USER chain" \
+        "sudo iptables -S DOCKER-USER  # verify as root, then restrict the published ports"
+    elif printf '%s\n' "$_fw_du" | grep -Eq -- '-j[[:space:]]+(DROP|REJECT)'; then
+      vha_warn FW-005 FW HIGH "Container-published ports are subject to the host firewall" \
+        "container port(s) published on all interfaces: $_fw_dp; DOCKER-USER contains blocking rules - verify each port is covered"
+    else
+      vha_fail FW-005 FW HIGH "Container-published ports are subject to the host firewall" \
+        "container port(s) published on all interfaces: $_fw_dp; DOCKER-USER has no DROP/REJECT rule, so ufw does not filter them" \
+        "publish on loopback (-p 127.0.0.1:<port>:<port>) or add: iptables -I DOCKER-USER -i <iface> -p tcp --dport <port> -j DROP"
     fi
   fi
 }

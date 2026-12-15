@@ -132,14 +132,14 @@ assert_contains "$_out" "EXIT CODES" "--help documents exit codes"
 
 _out=$("$BIN" --version 2>&1); _rc=$?
 assert_eq "$_rc" "0" "--version exits 0"
-assert_contains "$_out" "vps-hardening-audit 0.2.0" "--version prints the version"
+assert_contains "$_out" "vps-hardening-audit 0.3.0" "--version prints the version"
 
 _out=$("$BIN" --list-checks 2>&1); _rc=$?
 assert_eq "$_rc" "0" "--list-checks exits 0"
 assert_contains "$_out" "SSH-001" "--list-checks lists SSH checks"
 assert_contains "$_out" "DNS-002" "--list-checks lists network checks"
 _catalog_count=$(printf '%s\n' "$_out" | awk 'NR>1 && NF>0' | wc -l | tr -d ' ')
-assert_eq "$_catalog_count" "60" "--list-checks catalog has 60 checks"
+assert_eq "$_catalog_count" "62" "--list-checks catalog has 62 checks"
 
 _out=$("$BIN" --definitely-not-an-option 2>&1); _rc=$?
 assert_eq "$_rc" "64" "unknown option exits 64"
@@ -168,7 +168,7 @@ assert_eq "$_rc" "0" "hardened host JSON exits 0"
 assert_json_valid "$WORK/hardened.json" "hardened JSON is valid"
 assert_eq "$(json_field "$WORK/hardened.json" fail)" "0" "hardened JSON fail count is 0"
 assert_eq "$(json_field "$WORK/hardened.json" score)" "100" "hardened JSON score is 100"
-assert_eq "$(json_field "$WORK/hardened.json" total)" "60" "hardened JSON has 60 checks"
+assert_eq "$(json_field "$WORK/hardened.json" total)" "62" "hardened JSON has 62 checks"
 
 # ---------------------------------------------------------------------------
 # Vulnerable host
@@ -190,6 +190,8 @@ assert_contains "$_out" "FAIL  SYS-002" "vulnerable host flags SYN cookies"
 assert_contains "$_out" "WARN  SYS-020" "vulnerable host warns about disabled MAC"
 assert_contains "$_out" "WARN  NET-004" "vulnerable host flags a public-IP dev listener"
 assert_contains "$_out" "WARN  FW-004" "vulnerable host warns about missing brute-force protection"
+assert_contains "$_out" "FAIL  FW-005" "vulnerable host flags docker ports bypassing the firewall"
+assert_contains "$_out" "WARN  NET-005" "vulnerable host warns about container ports on all interfaces"
 
 "$BIN" --fixtures "$VULNERABLE" --json > "$WORK/vulnerable.json" 2>/dev/null
 assert_json_valid "$WORK/vulnerable.json" "vulnerable JSON is valid"
@@ -331,6 +333,41 @@ assert_contains "$_out" "PASS  FW-001" "nft input-chain drop is detected"
 assert_contains "$_out" "PASS  FW-002" "nft input-chain policy drop is default deny"
 
 # ---------------------------------------------------------------------------
+# Docker-published ports
+#
+# Docker DNATs published ports in PREROUTING/FORWARD, past ufw's INPUT rules.
+# With "userland-proxy": false no host listener exists, so ss(8) alone would
+# miss the port entirely - the inventory must merge docker's own view.
+# ---------------------------------------------------------------------------
+
+cp -R "$VULNERABLE" "$WORK/docker_nat"
+grep -v -e ':3306' -e ':8080' -e ':6379' \
+  "$WORK/docker_nat/cmd/ss_tuln.out" > "$WORK/docker_nat/ss.tmp"
+mv "$WORK/docker_nat/ss.tmp" "$WORK/docker_nat/cmd/ss_tuln.out"
+printf 'NAMES     PORTS\ndb        0.0.0.0:5432->5432/tcp\n' > "$WORK/docker_nat/cmd/docker_ps.out"
+_out=$("$BIN" --fixtures "$WORK/docker_nat" --only NET --verbose --no-color 2>&1)
+assert_contains "$_out" "FAIL  NET-003" "dnat-only container ports are merged into the inventory"
+assert_contains "$_out" "5432/tcp(0.0.0.0,container:db)" "container publishes are marked in the inventory"
+
+cp -R "$VULNERABLE" "$WORK/docker_guard"
+printf -- '-N DOCKER-USER\n-A DOCKER-USER -j RETURN\n-A DOCKER-USER -i eth0 -p tcp --dport 3306 -j DROP\n' \
+  > "$WORK/docker_guard/cmd/iptables_docker_user.out"
+_out=$("$BIN" --fixtures "$WORK/docker_guard" --only FW --no-color 2>&1)
+assert_contains "$_out" "WARN  FW-005" "DOCKER-USER blocking rules downgrade the bypass finding"
+
+cp -R "$HARDENED" "$WORK/no_docker"
+rm -f "$WORK/no_docker/cmd/docker_ps.out"
+_out=$("$BIN" --fixtures "$WORK/no_docker" --only FW,NET --no-color 2>&1)
+assert_contains "$_out" "SKIP  FW-005" "FW-005 skips cleanly without docker"
+assert_contains "$_out" "SKIP  NET-005" "NET-005 skips cleanly without docker"
+
+cp -R "$HARDENED" "$WORK/docker_web"
+printf 'NAMES     PORTS\nproxy     0.0.0.0:443->443/tcp, :::443->443/tcp\n' > "$WORK/docker_web/cmd/docker_ps.out"
+_out=$("$BIN" --fixtures "$WORK/docker_web" --only FW,NET --no-color 2>&1)
+assert_contains "$_out" "PASS  FW-005" "intentional web publishes are not a firewall bypass"
+assert_contains "$_out" "PASS  NET-005" "intentional web publishes pass the container check"
+
+# ---------------------------------------------------------------------------
 # Update backends (dnf-automatic, apk)
 # ---------------------------------------------------------------------------
 
@@ -401,7 +438,7 @@ assert_contains "$_out" "WARN 1" "warning-only fixture reports one warning"
 mkdir -p "$WORK/empty_host"
 _out=$("$BIN" --fixtures "$WORK/empty_host" --only NET --json 2>/dev/null); _rc=$?
 assert_eq "$_rc" "0" "empty fixture host exits 0"
-assert_contains "$_out" '"skip": 4' "empty fixture host skips network checks"
+assert_contains "$_out" '"skip": 5' "empty fixture host skips network checks"
 assert_contains "$_out" '"score": 100' "empty fixture host scores 100 (no invented findings)"
 
 _out=$("$BIN" --fixtures "$HARDENED" --output "$WORK" 2>&1); _rc=$?

@@ -10,7 +10,7 @@
 # Globals
 # ---------------------------------------------------------------------------
 
-VHA_VERSION=${VHA_VERSION:-"0.2.0"}
+VHA_VERSION=${VHA_VERSION:-"0.3.0"}
 
 # When set, all host reads are redirected to this fixture directory.
 VHA_FIXTURES=${VHA_FIXTURES:-}
@@ -147,6 +147,48 @@ vha_sysctl_get() {
   cat "/proc/sys/$_vkeypath" 2>/dev/null
 }
 
+# Parse `docker ps --format '{{.Names}} {{.Ports}}'` output and print
+# "port proto host name" for every container port published on all interfaces
+# (0.0.0.0, ::, *). Loopback-only publishes are omitted: they are not
+# reachable from the network. Container ports are published with Docker's own
+# DNAT rules, so this is the only reliable source when the userland proxy is
+# disabled and ss(8) sees nothing.
+vha_docker_public_ports() {
+  printf '%s\n' "${1:-}" | awk '
+    {
+      line = $0
+      gsub(/^[ \t]+|[ \t]+$/, "", line)
+      if (line == "") next
+      if (tolower(line) ~ /^names[ \t]/) next
+      name = line
+      sub(/[ \t].*$/, "", name)
+      ports = line
+      sub(/^[^ \t]+[ \t]*/, "", ports)
+      if (ports == "" || ports == line) next
+      gsub(/[ \t]+/, "", ports)
+      n = split(ports, item, ",")
+      for (i = 1; i <= n; i++) {
+        if (item[i] !~ /->/) continue
+        split(item[i], pair, "->")
+        src = pair[1]
+        dst = pair[2]
+        if (src !~ /:[0-9]+$/) continue
+        port = src
+        sub(/.*:/, "", port)
+        host = src
+        sub(/:[0-9]+$/, "", host)
+        gsub(/[\[\]]/, "", host)
+        if (host != "0.0.0.0" && host != "::" && host != "*" && host != "") continue
+        proto = dst
+        sub(/.*\//, "", proto)
+        key = port "/" proto
+        if (key in seen) continue
+        seen[key] = 1
+        printf "%s %s %s %s\n", port, proto, host, name
+      }
+    }'
+}
+
 vha_os_pretty() {
   _vos=""
   if vha_path /etc/os-release >/dev/null 2>&1; then
@@ -273,10 +315,12 @@ FW-001|HIGH|An active host firewall is present
 FW-002|HIGH|Firewall default inbound policy is deny
 FW-003|MEDIUM|SSH is explicitly allowed through the firewall
 FW-004|MEDIUM|Brute-force protection (fail2ban/sshguard) is active
+FW-005|HIGH|Container-published ports are subject to the host firewall
 NET-001|LOW|Public listening socket inventory
 NET-002|CRITICAL|No legacy plaintext admin services exposed
 NET-003|HIGH|No databases or caches publicly exposed
 NET-004|LOW|No development/app ports publicly exposed
+NET-005|LOW|Container ports are not published on all interfaces
 UPD-001|MEDIUM|Unattended security upgrades are configured
 UPD-002|MEDIUM|Security repository is enabled for auto-updates
 UPD-003|HIGH|No pending security updates

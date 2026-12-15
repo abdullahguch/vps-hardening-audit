@@ -1,6 +1,6 @@
 # vps-hardening-audit
 
-**One command. 60 security checks. Zero installs.**
+**One command. 62 security checks. Zero installs.**
 
 [![CI](https://github.com/abdullahguch/vps-hardening-audit/actions/workflows/ci.yml/badge.svg)](https://github.com/abdullahguch/vps-hardening-audit/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/abdullahguch/vps-hardening-audit)](https://github.com/abdullahguch/vps-hardening-audit/releases)
@@ -21,7 +21,7 @@ copy-pasteable fix, exit code `2`:
 ```console
 $ ./vps-hardening-audit.sh --only SSH,FS
 
-vps-hardening-audit v0.2.0
+vps-hardening-audit v0.3.0
 Host: vulnerable-vps | OS: Ubuntu 20.04.6 LTS | Kernel: 5.15.0-88-generic | Running as: regular user
 Mode: read-only audit | Checks: 25 | 2026-12-13T12:04:17Z
 
@@ -49,7 +49,7 @@ The same command after remediation — exit code `0`:
 ```console
 $ ./vps-hardening-audit.sh --only SSH,FS
 
-vps-hardening-audit v0.2.0
+vps-hardening-audit v0.3.0
 Host: hardened-vps | OS: Ubuntu 24.04.1 LTS | Kernel: 6.8.0-45-generic | Running as: regular user
 Mode: read-only audit | Checks: 25 | 2026-12-13T12:04:17Z
 
@@ -105,8 +105,8 @@ audit trails, run Lynis as well.
 Releases are pinned to a tag and published with a SHA256 checksum:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/abdullahguch/vps-hardening-audit/v0.2.0/dist/vps-hardening-audit.sh
-echo "8aa0ae4eb0e6cb7943228ec50caff6ecc3f8decfa65f06ae006db9c612f12763  vps-hardening-audit.sh" | sha256sum -c -
+curl -fsSLO https://raw.githubusercontent.com/abdullahguch/vps-hardening-audit/v0.3.0/dist/vps-hardening-audit.sh
+echo "624892d3a388cccab7637f8564bca4137994e70125ee8c59129a043e430facbf  vps-hardening-audit.sh" | sha256sum -c -
 less vps-hardening-audit.sh          # audit the auditor, it is read-only
 sudo sh vps-hardening-audit.sh
 ```
@@ -114,7 +114,7 @@ sudo sh vps-hardening-audit.sh
 Or stream it directly (review first if you prefer):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/abdullahguch/vps-hardening-audit/v0.2.0/dist/vps-hardening-audit.sh \
+curl -fsSL https://raw.githubusercontent.com/abdullahguch/vps-hardening-audit/v0.3.0/dist/vps-hardening-audit.sh \
   | sudo sh -s -- --json --output /tmp/audit.json
 ```
 
@@ -179,8 +179,8 @@ sudo ./bin/vps-hardening-audit --json --output - | curl -fsS -X POST \
 | Module | IDs | Focus |
 | --- | --- | --- |
 | SSH | `SSH-001`–`SSH-012` | sshd configuration, password auth, root login, host key modes |
-| Firewall | `FW-001`–`FW-004` | UFW / firewalld / nftables / iptables posture, SSH exposure, brute-force protection |
-| Network | `NET-001`–`NET-004` | wildcard and public-IP sockets, legacy admin ports, databases/caches, dev ports |
+| Firewall | `FW-001`–`FW-005` | UFW / firewalld / nftables / iptables posture, SSH exposure, brute-force protection, Docker publishes |
+| Network | `NET-001`–`NET-005` | wildcard and public-IP sockets, container publishes, legacy admin ports, databases/caches, dev ports |
 | Updates | `UPD-001`–`UPD-004` | apt/unattended-upgrades, dnf-automatic, apk, pending patches, reboot marker |
 | Filesystem | `FS-001`–`FS-013` | shadow/passwd/group, sudoers/NOPASSWD, `/root`, `/tmp`, world-writable `/etc`, cron, UID 0, empty passwords, password aging, Docker |
 | Kernel | `SYS-001`–`SYS-020` | ASLR, SYN cookies, rp_filter, redirects, IPv6, protected links, dmesg/kptr, ptrace, auditd, SELinux/AppArmor |
@@ -208,10 +208,12 @@ sudo ./bin/vps-hardening-audit --json --output - | curl -fsS -X POST \
 | FW-002 | HIGH | Firewall default inbound policy is deny |
 | FW-003 | MEDIUM | SSH is explicitly allowed through the firewall |
 | FW-004 | MEDIUM | Brute-force protection (fail2ban/sshguard) is active |
+| FW-005 | HIGH | Container-published ports are subject to the host firewall |
 | NET-001 | LOW | Public listening socket inventory |
 | NET-002 | CRITICAL | No legacy plaintext admin services exposed |
 | NET-003 | HIGH | No databases or caches publicly exposed |
 | NET-004 | LOW | No development/app ports publicly exposed |
+| NET-005 | LOW | Container ports are not published on all interfaces |
 | UPD-001 | MEDIUM | Unattended security upgrades are configured |
 | UPD-002 | MEDIUM | Security repository is enabled for auto-updates |
 | UPD-003 | HIGH | No pending security updates |
@@ -293,7 +295,7 @@ sudo ./vps-hardening-audit.sh --json -o /var/log/audit.json || \
 ```json
 {
   "tool": "vps-hardening-audit",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "schema_version": 1,
   "generated_at": "2026-12-13T12:04:17Z",
   "read_only": true,
@@ -306,8 +308,8 @@ sudo ./vps-hardening-audit.sh --json -o /var/log/audit.json || \
     "is_root": true
   },
   "summary": {
-    "total": 60,
-    "pass": 53,
+    "total": 62,
+    "pass": 55,
     "warn": 4,
     "fail": 2,
     "skip": 1,
@@ -340,9 +342,10 @@ added; consumers should ignore them.
 - It writes only to stdout/stderr, or to the single path passed with
   `--output`.
 - Commands it runs are read-only: `ufw status`, `iptables -S`, `nft list
-  ruleset`, `ss -tuln`, `apt list --upgradable`, `dnf updateinfo list`, `apk
-  version -l`, `fail2ban-client status`, `sshd -T` (root only), `pgrep`,
-  `sysctl`/`/proc/sys` reads, `openssl s_client` (with `--with-network`), `dig`.
+  ruleset`, `ss -tuln`, `docker ps`, `apt list --upgradable`, `dnf updateinfo
+  list`, `apk version -l`, `fail2ban-client status`, `sshd -T` (root only),
+  `pgrep`, `sysctl`/`/proc/sys` reads, `openssl s_client` (with
+  `--with-network`), `dig`.
 - Fixture mode (`--fixtures`) never falls back to the real host for file
   contents or command output, so tests are hermetic.
 - It is resilient to missing tools and to unprivileged execution; inability to
@@ -377,6 +380,30 @@ Other findings are not excused by a cloud firewall. SSH configuration, file
 permissions, sysctl values, password policy and pending patches live inside the
 VM and are still scored.
 
+### Docker published a port but `ufw status` looks clean. Why?
+
+Docker does not use ufw. A published container port (`-p 5432:5432`) is DNAT'ed
+in `nat PREROUTING` and forwarded through `FORWARD`, so it never reaches the
+`INPUT` rules ufw writes — and Docker inserts its own `ACCEPT` rules ahead of
+anything you add with `ufw deny`. Two consequences:
+
+- `ufw status` can look clean while a database is reachable from the internet.
+- With `"userland-proxy": false` in `/etc/docker/daemon.json` there is no host
+  listener at all, so `ss -tuln` shows nothing either.
+
+`vps-hardening-audit` handles both cases: `NET-001`–`NET-004` merge `docker ps`
+into the socket inventory, `NET-005` lists what is published on all interfaces,
+and `FW-005` fails when a non-web container port is published without a
+`DOCKER-USER` guard. Typical fixes:
+
+```sh
+# preferred: publish on loopback and put a reverse proxy in front
+docker run -p 127.0.0.1:5432:5432 postgres
+
+# or filter the published port before Docker's own ACCEPT rules
+iptables -I DOCKER-USER -i eth0 -p tcp --dport 5432 -j DROP
+```
+
 ### Why does the score differ from the number of failures?
 
 Scoring is normalised against the checks that actually applied, and weighted by
@@ -387,7 +414,7 @@ every check ran.
 ## Development
 
 ```sh
-# Run the full suite (103 assertions, no external test framework)
+# Run the full suite (112 assertions, no external test framework)
 sh tests/run_tests.sh
 
 # Lint
